@@ -75,6 +75,12 @@ function formatRemainingTime(ms) {
     return parts.join(' ');
 }
 
+// ✅ NEW: Credit calculator — 1 day = 1 credit
+function calculateCredits(durationMs) {
+    const MS_PER_DAY = 24 * 60 * 60 * 1000; // 86400000
+    return Math.max(1, Math.ceil(durationMs / MS_PER_DAY));
+}
+
 function computeKeyRemaining(keyData) {
     if (keyData.isPaused) return Math.max(0, keyData.pausedRemainingTime || 0);
     return Math.max(0, keyData.expiry - serverNow());
@@ -590,7 +596,8 @@ bot.onText(/\/start/, async (msg) => {
     helpText += "• /gen [KEY] [amount][unit] — custom key\n";
     helpText += "• /newkey [amount][unit] — PAID_V2 key\n";
     helpText += "• /mykeys — view your keys\n";
-    helpText += "• /mycredits — check credits\n\n";
+    helpText += "• /mycredits — check credits\n";
+    helpText += "   💡 Rate: 1 day = 1 credit (12h→1, 3d→3, 7d→7, 30d→30)\n\n";
     helpText += "🔍 SEARCH / CHECK / DELETE (Admin OK)\n";
     helpText += "• /findkey [text] — search keys (partial match)\n";
     helpText += "• /checkkey [KEY] — full details of a key\n";
@@ -857,14 +864,14 @@ bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
 
     const durationLabel = formatDurationLabel(parsed);
     const durationMs = parsed.ms;
-    const requiredCredits = Math.max(1, Math.ceil(durationMs / 3600000));
+    const requiredCredits = calculateCredits(durationMs);
 
     if (userId !== MAIN_OWNER_ID) {
         try {
             const adminData = await AdminModel.findOne({ userId });
             if (!adminData || adminData.credits < requiredCredits) {
                 const cc = adminData ? adminData.credits : 0;
-                return bot.sendMessage(replyChatId, `❌ Insufficient Credits!\nNeed: ${requiredCredits} (1 per hour)\nHave: ${cc}`);
+                return bot.sendMessage(replyChatId, `❌ Insufficient Credits!\nNeed: ${requiredCredits} (1 per day)\nHave: ${cc}`);
             }
             adminData.credits -= requiredCredits;
             await adminData.save();
@@ -903,12 +910,12 @@ bot.onText(/\/newkey(?: (.+))?/, async (msg, match) => {
 
     const durationLabel = formatDurationLabel(parsed);
     const durationMs = parsed.ms;
-    const requiredCredits = Math.max(1, Math.ceil(durationMs / 3600000));
+    const requiredCredits = calculateCredits(durationMs);
 
     if (userId !== MAIN_OWNER_ID) {
         const adminData = await AdminModel.findOne({ userId });
         if (!adminData || adminData.credits < requiredCredits) {
-            return bot.sendMessage(replyChatId, `❌ Insufficient Credits!\nNeed: ${requiredCredits}\nHave: ${adminData ? adminData.credits : 0}`);
+            return bot.sendMessage(replyChatId, `❌ Insufficient Credits!\nNeed: ${requiredCredits} (1 per day)\nHave: ${adminData ? adminData.credits : 0}`);
         }
     }
 
@@ -916,7 +923,7 @@ bot.onText(/\/newkey(?: (.+))?/, async (msg, match) => {
     pendingNewKey.set(reqId, { userId, replyChatId, durationMs, durationLabel, panel: 'PAID_V2', requiredCredits });
 
     await bot.sendMessage(replyChatId,
-        `💎 PAID_V2 Key\n\nValidity: ${durationLabel}\nCost: ${userId === MAIN_OWNER_ID ? 'FREE (Owner)' : requiredCredits + ' credits'}\n\nConfirm:`, {
+        `💎 PAID_V2 Key\n\nValidity: ${durationLabel}\nCost: ${userId === MAIN_OWNER_ID ? 'FREE (Owner)' : requiredCredits + ' credits (1/day)'}\n\nConfirm:`, {
             reply_markup: { inline_keyboard: [[
                 { text: `✅ Generate PAID_V2 (${durationLabel})`, callback_data: `paidv2:${reqId}` }
             ]] }
@@ -1202,7 +1209,17 @@ bot.onText(/\/mycredits/, async (msg) => {
     if (chatId === MAIN_OWNER_ID) return bot.sendMessage(chatId, "👑 Main Owner: Unlimited credits!");
     try {
         const adminData = await AdminModel.findOne({ userId: chatId });
-        bot.sendMessage(chatId, `💰 Your Credits: ${adminData ? adminData.credits : 0}`);
+        const credits = adminData ? adminData.credits : 0;
+        bot.sendMessage(chatId,
+            `💰 Your Credits: ${credits}\n\n` +
+            `📊 RATE (1 day = 1 credit):\n` +
+            `• 12h  → 1 credit\n` +
+            `• 1d   → 1 credit\n` +
+            `• 2d   → 2 credits\n` +
+            `• 3d   → 3 credits\n` +
+            `• 7d   → 7 credits\n` +
+            `• 30d  → 30 credits`
+        );
     } catch (e) { bot.sendMessage(chatId, "⚠️ Error."); }
 });
 
