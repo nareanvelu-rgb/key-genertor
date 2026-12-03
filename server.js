@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 
 // --- APNI DETAILS YAHAN DAALEIN ---
-const TOKEN = '8896652566:AAGS9oPW8sRZ-5964-Js4whQdYGPNuD443Q';
+const TOKEN = process.env.BOT_TOKEN || '8896652566:AAGS9oPW8sRZ-5964-Js4whQdYGPNuD443Q';
 const MAIN_OWNER_ID = 1834775993;
 
 const MONGO_URI = process.env.MONGO_URI || 'YOUR_MONGODB_ATLAS_CONNECTION_STRING_HERE';
@@ -18,6 +18,9 @@ const AROLINKS_API_KEY = process.env.AROLINKS_API_KEY || 'ad0491fe393247ceeea006
 const CLAIM_PAGE_URL = process.env.CLAIM_PAGE_URL || 'https://m1cheats-freekey.netlify.app/';
 const LINK_SECRET = process.env.LINK_SECRET || 'M1_FREE_KEY_SECRET_2026';
 const C2_SECRET = process.env.C2_SECRET || 'M1_C2_SECRET_2026_XYZ';
+
+// === NAYA: Shop bot ke liye internal API secret ===
+const INTERNAL_API_SECRET = process.env.INTERNAL_API_SECRET || 'M1_INTERNAL_SHOP_SECRET_2026';
 
 const COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const CLOCK_DRIFT_TOLERANCE_MS = 5 * 60 * 1000;
@@ -75,9 +78,8 @@ function formatRemainingTime(ms) {
     return parts.join(' ');
 }
 
-// ✅ NEW: Credit calculator — 1 day = 1 credit
 function calculateCredits(durationMs) {
-    const MS_PER_DAY = 24 * 60 * 60 * 1000; // 86400000
+    const MS_PER_DAY = 24 * 60 * 60 * 1000;
     return Math.max(1, Math.ceil(durationMs / MS_PER_DAY));
 }
 
@@ -271,6 +273,52 @@ async function createTwelveHourKeyInDb() {
         createdBy: MAIN_OWNER_ID
     });
 }
+
+// ============================================================
+// ⚡ NAYA — INTERNAL KEY ISSUE API (SHOP BOT KE LIYE)
+// ============================================================
+function internalAuthOk(req) {
+    const h = req.headers['x-internal-secret'];
+    return typeof h === 'string' && h === INTERNAL_API_SECRET;
+}
+
+app.post('/api/internal/issue-key', async (req, res) => {
+    if (!internalAuthOk(req)) return res.status(403).json({ success: false, message: 'forbidden' });
+    try {
+        const { durationMs, panel, createdBy, orderId, customKey } = req.body || {};
+        const ms = Number(durationMs);
+        if (!Number.isFinite(ms) || ms < 60000) {
+            return res.json({ success: false, message: 'invalid durationMs (min 60000)' });
+        }
+        const parsed = { ms, days: ms / 86400000, hours: ms / 3600000, unit: 'd' };
+        const durationLabel = formatDurationLabel(parsed);
+
+        const created = await createKeyInDb({
+            durationMs: ms,
+            durationLabel,
+            panel: (panel || 'DEFAULT').toUpperCase(),
+            createdBy: createdBy || MAIN_OWNER_ID,
+            customKey: customKey || null
+        });
+
+        const now = serverNow();
+        console.log(`[INTERNAL] Key issued for order ${orderId || '?'} → ${created.key} (${durationLabel})`);
+
+        return res.json({
+            success: true,
+            key: created.key,
+            panel: created.panel,
+            expiresAt: created.expiry,
+            serverTime: now,
+            remainingMs: created.expiry - now,
+            remainingText: formatRemainingTime(created.expiry - now),
+            orderId: orderId || null
+        });
+    } catch (e) {
+        console.error('Internal issue-key error:', e);
+        return res.json({ success: false, message: e.message || 'key issue failed' });
+    }
+});
 
 // ============================================================
 // FREE 12H KEY API
