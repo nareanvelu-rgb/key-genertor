@@ -19,7 +19,7 @@ const CLAIM_PAGE_URL = process.env.CLAIM_PAGE_URL || 'https://m1cheats-freekey.n
 const LINK_SECRET = process.env.LINK_SECRET || 'M1_FREE_KEY_SECRET_2026';
 const C2_SECRET = process.env.C2_SECRET || 'M1_C2_SECRET_2026_XYZ';
 
-// === NAYA: Shop bot ke liye internal API secret ===
+// === SHOP BOT KE LIYE INTERNAL API SECRET ===
 const INTERNAL_API_SECRET = process.env.INTERNAL_API_SECRET || 'M1_INTERNAL_SHOP_SECRET_2026';
 
 const COOLDOWN_MS = 12 * 60 * 60 * 1000;
@@ -36,6 +36,7 @@ function parseDuration(input) {
         return { ms: DEFAULT_MS, raw: '30d', days: 30, hours: 720, unit: 'd' };
     }
     if (typeof input === 'number') {
+        if (!Number.isFinite(input) || input <= 0) return null;
         const days = Math.max(1, Math.floor(input));
         return { ms: days * 86400000, raw: `${days}d`, days, hours: days * 24, unit: 'd' };
     }
@@ -45,21 +46,22 @@ function parseDuration(input) {
         const days = Math.max(1, parseInt(str, 10));
         return { ms: days * 86400000, raw: `${days}d`, days, hours: days * 24, unit: 'd' };
     }
-    const match = str.match(/^(\d+)\s*(s|m|h|d|w)$/);
+    const match = str.match(/^(\d+(?:\.\d+)?)\s*(s|m|h|d|w)$/);
     if (!match) return null;
-    const value = Math.max(1, parseInt(match[1], 10));
+    const value = parseFloat(match[1]);
+    if (!Number.isFinite(value) || value <= 0) return null;
     const unit = match[2];
     const multipliers = { s: 1000, m: 60000, h: 3600000, d: 86400000, w: 604800000 };
-    const ms = value * multipliers[unit];
-    return { ms, raw: `${value}${unit}`, days: ms / 86400000, hours: ms / 3600000, unit };
+    const ms = Math.max(1000, Math.round(value * multipliers[unit]));
+    return { ms, raw: `${match[1]}${unit}`, days: ms / 86400000, hours: ms / 3600000, unit };
 }
 
 function formatDurationLabel(parsed) {
     if (!parsed) return '?';
-    if (parsed.unit === 'h') return `${parsed.hours}h`;
-    if (parsed.unit === 'm') return `${parsed.ms / 60000}m`;
-    if (parsed.unit === 's') return `${parsed.ms / 1000}s`;
-    if (parsed.unit === 'w') return `${parsed.ms / 604800000}w`;
+    if (parsed.unit === 'h') return `${Math.round(parsed.hours * 100) / 100}h`;
+    if (parsed.unit === 'm') return `${Math.round((parsed.ms / 60000) * 100) / 100}m`;
+    if (parsed.unit === 's') return `${Math.round((parsed.ms / 1000) * 100) / 100}s`;
+    if (parsed.unit === 'w') return `${Math.round((parsed.ms / 604800000) * 100) / 100}w`;
     return `${Math.round(parsed.days * 100) / 100}d`;
 }
 
@@ -248,8 +250,9 @@ function makeUnique12hKey() {
 async function createKeyInDb({ durationMs, durationLabel, panel = 'DEFAULT', createdBy, customKey = null }) {
     const createdAt = serverNow();
     const expiryTime = createdAt + durationMs;
+    const normalizedCustom = customKey ? String(customKey).trim().toUpperCase() : null;
     for (let attempt = 0; attempt < 6; attempt++) {
-        const newKey = customKey || (panel === 'FREE_12H' ? makeUnique12hKey() : generateRandomM1Key());
+        const newKey = normalizedCustom || (panel === 'FREE_12H' ? makeUnique12hKey() : generateRandomM1Key());
         try {
             const doc = await KeyModel.create({
                 key: newKey, panel, expiry: expiryTime, createdAt,
@@ -259,7 +262,7 @@ async function createKeyInDb({ durationMs, durationLabel, panel = 'DEFAULT', cre
             return { key: doc.key, expiry: expiryTime, createdAt, durationMs, durationLabel, panel };
         } catch (err) {
             if (err.code !== 11000) throw err;
-            if (customKey) throw new Error('Custom key already exists');
+            if (normalizedCustom) throw new Error('Custom key already exists');
         }
     }
     throw new Error('Could not generate unique key');
@@ -275,7 +278,7 @@ async function createTwelveHourKeyInDb() {
 }
 
 // ============================================================
-// ⚡ NAYA — INTERNAL KEY ISSUE API (SHOP BOT KE LIYE)
+// ⚡ INTERNAL KEY ISSUE API (SHOP BOT KE LIYE)
 // ============================================================
 function internalAuthOk(req) {
     const h = req.headers['x-internal-secret'];
@@ -285,29 +288,48 @@ function internalAuthOk(req) {
 app.post('/api/internal/issue-key', async (req, res) => {
     if (!internalAuthOk(req)) return res.status(403).json({ success: false, message: 'forbidden' });
     try {
-        const { durationMs, panel, createdBy, orderId, customKey } = req.body || {};
-        const ms = Number(durationMs);
-        if (!Number.isFinite(ms) || ms < 60000) {
-            return res.json({ success: false, message: 'invalid durationMs (min 60000)' });
+        const { durationMs, duration, panel, createdBy, orderId, customKey } = req.body || {};
+
+        let parsed = null;
+        if (duration !== undefined && duration !== null && String(duration).trim() !== '') {
+            parsed = parseDuration(duration);
+        } else if (durationMs !== undefined && durationMs !== null) {
+            const msNum = Number(durationMs);
+            if (Number.isFinite(msNum) && msNum >= 1000) {
+                const unit = msNum % 86400000 === 0 ? 'd' : (msNum % 3600000 === 0 ? 'h' : 'm');
+                parsed = {
+                    ms: Math.round(msNum),
+                    days: msNum / 86400000,
+                    hours: msNum / 3600000,
+                    unit
+                };
+            }
         }
-        const parsed = { ms, days: ms / 86400000, hours: ms / 3600000, unit: 'd' };
+
+        if (!parsed || parsed.ms < 1000) {
+            return res.json({ success: false, message: 'invalid duration or durationMs' });
+        }
+
         const durationLabel = formatDurationLabel(parsed);
+        const creatorId = Number(createdBy) || MAIN_OWNER_ID;
+        const normalizedPanel = String(panel || 'DEFAULT').trim().toUpperCase() || 'DEFAULT';
 
         const created = await createKeyInDb({
-            durationMs: ms,
+            durationMs: parsed.ms,
             durationLabel,
-            panel: (panel || 'DEFAULT').toUpperCase(),
-            createdBy: createdBy || MAIN_OWNER_ID,
+            panel: normalizedPanel,
+            createdBy: creatorId,
             customKey: customKey || null
         });
 
         const now = serverNow();
-        console.log(`[INTERNAL] Key issued for order ${orderId || '?'} → ${created.key} (${durationLabel})`);
+        console.log(`[INTERNAL] Key issued for order ${orderId || '?'} → ${created.key} (${durationLabel}, panel=${normalizedPanel})`);
 
         return res.json({
             success: true,
             key: created.key,
             panel: created.panel,
+            durationLabel: created.durationLabel,
             expiresAt: created.expiry,
             serverTime: now,
             remainingMs: created.expiry - now,
