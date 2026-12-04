@@ -150,7 +150,9 @@ const keySchema = new mongoose.Schema({
     createdBy: { type: Number, required: true },
     hwid: { type: String, default: null },
     isPaused: { type: Boolean, default: false },
-    pausedRemainingTime: { type: Number, default: 0 }
+    pausedRemainingTime: { type: Number, default: 0 },
+    // 🆕 Unlimited device support
+    deviceLimit: { type: String, default: '1' } // '1' = single device, 'unlimited' = no HWID lock
 });
 
 const adminSchema = new mongoose.Schema({
@@ -247,7 +249,7 @@ function makeUnique12hKey() {
     return `M1-12H-${p1}-${p2}-${p3}`;
 }
 
-async function createKeyInDb({ durationMs, durationLabel, panel = 'DEFAULT', createdBy, customKey = null }) {
+async function createKeyInDb({ durationMs, durationLabel, panel = 'DEFAULT', createdBy, customKey = null, deviceLimit = '1' }) {
     const createdAt = serverNow();
     const expiryTime = createdAt + durationMs;
     const normalizedCustom = customKey ? String(customKey).trim().toUpperCase() : null;
@@ -257,9 +259,10 @@ async function createKeyInDb({ durationMs, durationLabel, panel = 'DEFAULT', cre
             const doc = await KeyModel.create({
                 key: newKey, panel, expiry: expiryTime, createdAt,
                 durationMs, durationLabel, createdBy,
-                hwid: null, isPaused: false, pausedRemainingTime: 0
+                hwid: null, isPaused: false, pausedRemainingTime: 0,
+                deviceLimit
             });
-            return { key: doc.key, expiry: expiryTime, createdAt, durationMs, durationLabel, panel };
+            return { key: doc.key, expiry: expiryTime, createdAt, durationMs, durationLabel, panel, deviceLimit };
         } catch (err) {
             if (err.code !== 11000) throw err;
             if (normalizedCustom) throw new Error('Custom key already exists');
@@ -288,7 +291,7 @@ function internalAuthOk(req) {
 app.post('/api/internal/issue-key', async (req, res) => {
     if (!internalAuthOk(req)) return res.status(403).json({ success: false, message: 'forbidden' });
     try {
-        const { durationMs, duration, panel, createdBy, orderId, customKey } = req.body || {};
+        const { durationMs, duration, panel, createdBy, orderId, customKey, deviceLimit } = req.body || {};
 
         let parsed = null;
         if (duration !== undefined && duration !== null && String(duration).trim() !== '') {
@@ -313,22 +316,25 @@ app.post('/api/internal/issue-key', async (req, res) => {
         const durationLabel = formatDurationLabel(parsed);
         const creatorId = Number(createdBy) || MAIN_OWNER_ID;
         const normalizedPanel = String(panel || 'DEFAULT').trim().toUpperCase() || 'DEFAULT';
+        const effectiveDeviceLimit = String(deviceLimit || '1').toLowerCase() === 'unlimited' ? 'unlimited' : '1';
 
         const created = await createKeyInDb({
             durationMs: parsed.ms,
             durationLabel,
             panel: normalizedPanel,
             createdBy: creatorId,
-            customKey: customKey || null
+            customKey: customKey || null,
+            deviceLimit: effectiveDeviceLimit
         });
 
         const now = serverNow();
-        console.log(`[INTERNAL] Key issued for order ${orderId || '?'} → ${created.key} (${durationLabel}, panel=${normalizedPanel})`);
+        console.log(`[INTERNAL] Key issued for order ${orderId || '?'} → ${created.key} (${durationLabel}, panel=${normalizedPanel}, deviceLimit=${effectiveDeviceLimit})`);
 
         return res.json({
             success: true,
             key: created.key,
             panel: created.panel,
+            deviceLimit: created.deviceLimit,
             durationLabel: created.durationLabel,
             expiresAt: created.expiry,
             serverTime: now,
@@ -489,16 +495,29 @@ app.post('/verify', async (req, res) => {
                 remainingMs: 0, remainingText: 'Expired'
             });
         }
-        if (keyData.hwid === null || keyData.hwid === "") {
-            keyData.hwid = hwid;
-            await keyData.save();
-        } else if (keyData.hwid !== hwid) {
-            return res.json({
-                success: false,
-                message: "Device Mismatch!\nThis key is locked to another device.\nContact @m1cheatshopbot to reset.",
-                serverTime: now
-            });
+
+        const isUnlimited = keyData.deviceLimit === 'unlimited';
+
+        if (!isUnlimited) {
+            // Single device: HWID lock
+            if (keyData.hwid === null || keyData.hwid === "") {
+                keyData.hwid = hwid;
+                await keyData.save();
+            } else if (keyData.hwid !== hwid) {
+                return res.json({
+                    success: false,
+                    message: "Device Mismatch!\nThis key is locked to another device.\nContact @m1cheatshopbot to reset.",
+                    serverTime: now
+                });
+            }
+        } else {
+            // Unlimited: no HWID check, but clear any existing HWID to avoid confusion
+            if (keyData.hwid) {
+                keyData.hwid = null;
+                await keyData.save();
+            }
         }
+
         let clockDriftWarning = null;
         if (typeof clientTime === 'number' && Number.isFinite(clientTime)) {
             const drift = Math.abs(clientTime - now);
@@ -508,7 +527,9 @@ app.post('/verify', async (req, res) => {
         }
         return res.json({
             success: true, message: "Login Successful!",
-            key: keyData.key, panel: keyData.panel || 'DEFAULT', hwid: keyData.hwid,
+            key: keyData.key, panel: keyData.panel || 'DEFAULT',
+            hwid: isUnlimited ? null : keyData.hwid,
+            deviceLimit: keyData.deviceLimit,
             serverTime: now, expiresAt: keyData.expiry,
             remainingMs: status.remainingMs, remainingText: status.remainingText,
             expired: false, clockDriftWarning
@@ -528,11 +549,12 @@ app.post('/api/key/status', async (req, res) => {
         if (!key) return res.json({ success: false, message: 'Key required' });
         const keyData = await KeyModel.findOne({ key: String(key).trim().toUpperCase() });
         if (!keyData) return res.json({ success: false, message: 'Invalid key' });
-        if (hwid && keyData.hwid && keyData.hwid !== hwid) {
+        const isUnlimited = keyData.deviceLimit === 'unlimited';
+        if (!isUnlimited && hwid && keyData.hwid && keyData.hwid !== hwid) {
             return res.json({ success: false, message: 'Device mismatch' });
         }
         const status = buildKeyStatus(keyData);
-        return res.json({ success: true, ...status });
+        return res.json({ success: true, ...status, deviceLimit: keyData.deviceLimit });
     } catch (e) {
         console.error('Key status error:', e);
         return res.json({ success: false, message: 'Server error' });
@@ -660,11 +682,12 @@ bot.onText(/\/start/, async (msg) => {
 
     let helpText = "👑 M1 BISKUT KEY GENERATOR 👑\n\n";
     helpText += "🔑 GENERATE KEYS\n";
-    helpText += "• /gen [amount][unit] — DEFAULT key\n";
+    helpText += "• /gen — DEFAULT key (asks device type first)\n";
+    helpText += "• /gen [amount][unit] — DEFAULT key with duration\n";
     helpText += "   Units: h(hour), d(day), m(min), s(sec), w(week)\n";
     helpText += "   Examples: /gen 5h | /gen 7d | /gen 30\n";
     helpText += "• /gen [KEY] [amount][unit] — custom key\n";
-    helpText += "• /newkey [amount][unit] — PAID_V2 key\n";
+    helpText += "• /newkey [amount][unit] — PAID_V2 key (asks device type)\n";
     helpText += "• /mykeys — view your keys\n";
     helpText += "• /mycredits — check credits\n";
     helpText += "   💡 Rate: 1 day = 1 credit (12h→1, 3d→3, 7d→7, 30d→30)\n\n";
@@ -901,9 +924,11 @@ bot.onText(/\/getfile (\S+) (\S+) (.+)/, (msg, match) => {
 // ============================================================
 const pendingNewKey = new Map();
 const pendingBulkKey = new Map();
+// 🆕 Pending device-type selection for /gen (single duration keys)
+const pendingGenDevice = new Map();
 
 // ============================================================
-// /gen
+// /gen — NOW ASKS DEVICE TYPE FIRST
 // ============================================================
 bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
     const userId = msg.from.id;
@@ -936,6 +961,7 @@ bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
     const durationMs = parsed.ms;
     const requiredCredits = calculateCredits(durationMs);
 
+    // Credits check now (to fail fast), but deduct only after confirmation
     if (userId !== MAIN_OWNER_ID) {
         try {
             const adminData = await AdminModel.findOne({ userId });
@@ -943,33 +969,29 @@ bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
                 const cc = adminData ? adminData.credits : 0;
                 return bot.sendMessage(replyChatId, `❌ Insufficient Credits!\nNeed: ${requiredCredits} (1 per day)\nHave: ${cc}`);
             }
-            adminData.credits -= requiredCredits;
-            await adminData.save();
         } catch (e) { return bot.sendMessage(replyChatId, "⚠️ DB error."); }
     }
 
-    try {
-        const created = await createKeyInDb({
-            durationMs, durationLabel, panel: 'DEFAULT',
-            createdBy: userId, customKey: customKey || null
-        });
-        let s = `✅ DEFAULT Key Generated!\n\nPanel: DEFAULT\nValidity: ${durationLabel} (${formatRemainingTime(durationMs)})\nExpires: ${new Date(created.expiry).toISOString()}\n\nKey:\n${created.key}`;
-        if (userId !== MAIN_OWNER_ID) {
-            const ua = await AdminModel.findOne({ userId });
-            s += `\n\nCredits Left: ${ua ? ua.credits : 0}`;
-        }
-        bot.sendMessage(replyChatId, s);
-    } catch (e) {
-        if (userId !== MAIN_OWNER_ID) {
-            await AdminModel.findOneAndUpdate({ userId }, { $inc: { credits: requiredCredits } });
-        }
-        bot.sendMessage(replyChatId, `⚠️ ${e.message || 'Key generate nahi ho payi.'}`);
-    }
+    // Ask device type
+    const reqId = `${userId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    pendingGenDevice.set(reqId, {
+        userId, replyChatId, durationMs, durationLabel, panel: 'DEFAULT',
+        customKey: customKey || null, requiredCredits
+    });
+
+    const durationText = customKey ? `Custom: ${customKey} | ${durationLabel}` : `${durationLabel}`;
+    await bot.sendMessage(replyChatId,
+        `🎟️ Key Banao — ${durationText}\n\nDevice type select karo:\n\n` +
+        `🔒 1 Device → HWID lock (sirf pehla device chalega)\n` +
+        `♾️ Unlimited → jitne devices chaho login karo (no HWID lock)`, {
+        reply_markup: { inline_keyboard: [[
+            { text: '🔒 1 Device', callback_data: `gendev:1:${reqId}` },
+            { text: '♾️ Unlimited', callback_data: `gendev:unlimited:${reqId}` }
+        ]] }
+    });
 });
 
-// ============================================================
-// /newkey
-// ============================================================
+// /newkey — also asks device type
 bot.onText(/\/newkey(?: (.+))?/, async (msg, match) => {
     const userId = msg.from.id;
     const replyChatId = msg.chat.id;
@@ -993,17 +1015,16 @@ bot.onText(/\/newkey(?: (.+))?/, async (msg, match) => {
     pendingNewKey.set(reqId, { userId, replyChatId, durationMs, durationLabel, panel: 'PAID_V2', requiredCredits });
 
     await bot.sendMessage(replyChatId,
-        `💎 PAID_V2 Key\n\nValidity: ${durationLabel}\nCost: ${userId === MAIN_OWNER_ID ? 'FREE (Owner)' : requiredCredits + ' credits (1/day)'}\n\nConfirm:`, {
+        `💎 PAID_V2 Key — ${durationLabel}\nCost: ${userId === MAIN_OWNER_ID ? 'FREE (Owner)' : requiredCredits + ' credits'}\n\nDevice type select karo:`, {
             reply_markup: { inline_keyboard: [[
-                { text: `✅ Generate PAID_V2 (${durationLabel})`, callback_data: `paidv2:${reqId}` }
+                { text: '🔒 1 Device', callback_data: `gendev:1:${reqId}` },
+                { text: '♾️ Unlimited', callback_data: `gendev:unlimited:${reqId}` }
             ]] }
         }
     );
 });
 
-// ============================================================
-// /bulk
-// ============================================================
+// /bulk — asks device type too
 bot.onText(/\/bulk(?: (.+))?/, async (msg, match) => {
     const chatId = msg.from.id;
     if (chatId !== MAIN_OWNER_ID) return bot.sendMessage(chatId, "❌ Sirf Main Owner!");
@@ -1020,19 +1041,22 @@ bot.onText(/\/bulk(?: (.+))?/, async (msg, match) => {
     pendingBulkKey.set(reqId, { userId: chatId, replyChatId: msg.chat.id, count, durationMs: parsed.ms, durationLabel });
 
     await bot.sendMessage(msg.chat.id,
-        `📦 Bulk Keys Setup\n\nCount: ${count} keys\nValidity: ${durationLabel}\n\nKaunsi key?`, {
-            reply_markup: { inline_keyboard: [[
-                { text: "💎 Paid Key (PAID_V2)", callback_data: `bulkpanel:PAID_V2:${reqId}` },
-                { text: "🆓 Free Key (DEFAULT)", callback_data: `bulkpanel:DEFAULT:${reqId}` }
-            ]] }
+        `📦 Bulk Keys Setup\n\nCount: ${count} keys\nValidity: ${durationLabel}\n\nDevice type select karo:`, {
+            reply_markup: { inline_keyboard: [
+                [
+                    { text: '🔒 1 Device', callback_data: `bulkdev:1:${reqId}` },
+                    { text: '♾️ Unlimited', callback_data: `bulkdev:unlimited:${reqId}` }
+                ]
+            ] }
         }
     );
 });
 
-async function runBulkGeneration(query, pending, selectedPanel) {
+async function runBulkGeneration(query, pending, selectedPanel, deviceLimit) {
     const { userId, replyChatId, count, durationMs, durationLabel } = pending;
     const labelType = selectedPanel === 'PAID_V2' ? 'Paid (PAID_V2)' : 'Free (DEFAULT)';
-    const statusMsg = await bot.sendMessage(replyChatId, `⏳ Generating ${count} ${labelType} keys (${durationLabel})...`);
+    const deviceText = deviceLimit === 'unlimited' ? '♾️ Unlimited' : '🔒 1 Device';
+    const statusMsg = await bot.sendMessage(replyChatId, `⏳ Generating ${count} ${labelType} keys (${durationLabel}, ${deviceText})...`);
     try {
         const createdAt = serverNow();
         const expiryTime = createdAt + durationMs;
@@ -1047,7 +1071,8 @@ async function runBulkGeneration(query, pending, selectedPanel) {
                 keysBatch.push({
                     key: newKey, panel: selectedPanel, expiry: expiryTime,
                     createdAt, durationMs, durationLabel,
-                    createdBy: userId, hwid: null, isPaused: false, pausedRemainingTime: 0
+                    createdBy: userId, hwid: null, isPaused: false, pausedRemainingTime: 0,
+                    deviceLimit
                 });
             }
         }
@@ -1060,9 +1085,10 @@ async function runBulkGeneration(query, pending, selectedPanel) {
         }
         const keysText = generatedKeys.join('\n');
         const panelTag = selectedPanel === 'PAID_V2' ? 'paid_v2' : 'free_default';
-        const fileName = `bulk_${panelTag}_${count}_${durationLabel}.txt`;
+        const deviceTag = deviceLimit === 'unlimited' ? 'unlimited' : 'single';
+        const fileName = `bulk_${panelTag}_${deviceTag}_${count}_${durationLabel}.txt`;
         await bot.sendDocument(replyChatId, Buffer.from(keysText, 'utf-8'),
-            { caption: `✅ ${count} ${labelType} Keys Generated!\nPanel: ${selectedPanel}\nValidity: ${durationLabel}\nExpires: ${new Date(expiryTime).toISOString()}` },
+            { caption: `✅ ${count} ${labelType} Keys Generated!\nPanel: ${selectedPanel}\nDevice: ${deviceText}\nValidity: ${durationLabel}\nExpires: ${new Date(expiryTime).toISOString()}` },
             { filename: fileName, contentType: 'text/plain' });
         const preview = generatedKeys.slice(0, 10).map((k, i) => `${i + 1}. ${k}`).join('\n');
         await bot.sendMessage(replyChatId, `📋 First 10 Keys:\n\n${preview}`);
@@ -1099,9 +1125,69 @@ bot.on('callback_query', async (query) => {
             return;
         }
 
-        if (data.startsWith("bulkpanel:")) {
+        // 🆕 Device type selection for /gen & /newkey
+        if (data.startsWith("gendev:")) {
             const parts = data.split(":");
-            const selectedPanel = parts[1] === 'PAID_V2' ? 'PAID_V2' : 'DEFAULT';
+            const deviceLimit = parts[1] === 'unlimited' ? 'unlimited' : '1';
+            const reqId = parts.slice(2).join(":");
+
+            // Check pendingGenDevice first (for /gen), then pendingNewKey (for /newkey)
+            let pending = pendingGenDevice.get(reqId);
+            let isGen = true;
+            if (!pending) {
+                pending = pendingNewKey.get(reqId);
+                isGen = false;
+            }
+            if (!pending) return bot.answerCallbackQuery(query.id, { text: "Request expire ho gaya." });
+            if (pending.userId !== clickerId && clickerId !== MAIN_OWNER_ID) {
+                return bot.answerCallbackQuery(query.id, { text: "Sirf requester ke liye.", show_alert: true });
+            }
+            if (isGen) pendingGenDevice.delete(reqId);
+            else pendingNewKey.delete(reqId);
+
+            const { durationMs, durationLabel, customKey } = pending;
+
+            // Deduct credits now (for non-owner)
+            if (clickerId !== MAIN_OWNER_ID) {
+                const adminData = await AdminModel.findOne({ userId: clickerId });
+                if (!adminData || adminData.credits < pending.requiredCredits) {
+                    await bot.answerCallbackQuery(query.id, { text: "Insufficient credits!" });
+                    return bot.sendMessage(replyChatId, `❌ Need ${pending.requiredCredits} credits.`);
+                }
+                adminData.credits -= pending.requiredCredits;
+                await adminData.save();
+            }
+
+            try {
+                const created = await createKeyInDb({
+                    durationMs, durationLabel,
+                    panel: pending.panel,
+                    createdBy: clickerId,
+                    customKey: isGen ? (customKey || null) : null,
+                    deviceLimit
+                });
+                await bot.answerCallbackQuery(query.id, { text: "Key generated!" });
+                const deviceText = deviceLimit === 'unlimited' ? '♾️ Unlimited Device' : '🔒 1 Device';
+                let outText = `✅ ${pending.panel} Key Generated!\n\nPanel: ${pending.panel}\nDevice: ${deviceText}\nValidity: ${durationLabel}\nExpires: ${new Date(created.expiry).toISOString()}\n\nKey:\n${created.key}`;
+                if (clickerId !== MAIN_OWNER_ID) {
+                    const ua = await AdminModel.findOne({ userId: clickerId });
+                    outText += `\n\nCredits Left: ${ua ? ua.credits : 0}`;
+                }
+                await bot.sendMessage(replyChatId, outText);
+            } catch (err) {
+                if (clickerId !== MAIN_OWNER_ID) {
+                    await AdminModel.findOneAndUpdate({ userId: clickerId }, { $inc: { credits: pending.requiredCredits } });
+                }
+                await bot.answerCallbackQuery(query.id, { text: "Key generate nahi ho payi!" });
+                await bot.sendMessage(replyChatId, `⚠️ ${err.message}`);
+            }
+            return;
+        }
+
+        // 🆕 Device type selection for /bulk
+        if (data.startsWith("bulkdev:")) {
+            const parts = data.split(":");
+            const deviceLimit = parts[1] === 'unlimited' ? 'unlimited' : '1';
             const reqId = parts.slice(2).join(":");
             const pending = pendingBulkKey.get(reqId);
             if (!pending) return bot.answerCallbackQuery(query.id, { text: "Bulk request expire ho gaya." });
@@ -1109,8 +1195,33 @@ bot.on('callback_query', async (query) => {
                 return bot.answerCallbackQuery(query.id, { text: "Sirf owner ke liye.", show_alert: true });
             }
             pendingBulkKey.delete(reqId);
+
+            // Now ask which panel
+            await bot.answerCallbackQuery(query.id, { text: "Ab panel choose karo" });
+            await bot.sendMessage(pending.replyChatId,
+                `Panel select karo (${deviceLimit === 'unlimited' ? '♾️ Unlimited' : '🔒 1 Device'}):`, {
+                    reply_markup: { inline_keyboard: [[
+                        { text: "💎 Paid Key (PAID_V2)", callback_data: `bulkpanel:PAID_V2:${reqId}:${deviceLimit}` },
+                        { text: "🆓 Free Key (DEFAULT)", callback_data: `bulkpanel:DEFAULT:${reqId}:${deviceLimit}` }
+                    ]] }
+                }
+            );
+            return;
+        }
+
+        if (data.startsWith("bulkpanel:")) {
+            const parts = data.split(":");
+            const selectedPanel = parts[1] === 'PAID_V2' ? 'PAID_V2' : 'DEFAULT';
+            const deviceLimit = parts[3] === 'unlimited' ? 'unlimited' : '1';
+            const reqId = parts[2];
+            const pending = pendingBulkKey.get(reqId);
+            if (!pending) return bot.answerCallbackQuery(query.id, { text: "Bulk request expire ho gaya." });
+            if (pending.userId !== clickerId && clickerId !== MAIN_OWNER_ID) {
+                return bot.answerCallbackQuery(query.id, { text: "Sirf owner ke liye.", show_alert: true });
+            }
+            pendingBulkKey.delete(reqId);
             await bot.answerCallbackQuery(query.id, { text: `${selectedPanel} bulk shuru...` });
-            await runBulkGeneration(query, pending, selectedPanel);
+            await runBulkGeneration(query, pending, selectedPanel, deviceLimit);
             return;
         }
 
@@ -1137,10 +1248,10 @@ bot.on('callback_query', async (query) => {
 
             try {
                 const created = await createKeyInDb({
-                    durationMs, durationLabel, panel: 'PAID_V2', createdBy: clickerId
+                    durationMs, durationLabel, panel: 'PAID_V2', createdBy: clickerId, deviceLimit: '1'
                 });
                 await bot.answerCallbackQuery(query.id, { text: "PAID_V2 key generated!" });
-                let outText = `✅ PAID_V2 Key Generated!\n\nPanel: PAID_V2\nValidity: ${durationLabel}\nExpires: ${new Date(created.expiry).toISOString()}\n\nKey:\n${created.key}`;
+                let outText = `✅ PAID_V2 Key Generated!\n\nPanel: PAID_V2\nDevice: 🔒 1 Device\nValidity: ${durationLabel}\nExpires: ${new Date(created.expiry).toISOString()}\n\nKey:\n${created.key}`;
                 if (clickerId !== MAIN_OWNER_ID) {
                     const ua = await AdminModel.findOne({ userId: clickerId });
                     outText += `\n\nCredits Left: ${ua ? ua.credits : 0}`;
@@ -1178,7 +1289,7 @@ bot.onText(/\/findkey(?: (.+))?/, async (msg, match) => {
         for (const k of keys) {
             const st = buildKeyStatus(k);
             const icon = st.isPaused ? '⏸️' : (st.expired ? '🔴' : '🟢');
-            const lock = k.hwid ? '🔒' : '🔓';
+            const lock = k.deviceLimit === 'unlimited' ? '♾️' : (k.hwid ? '🔒' : '🔓');
             const dur = k.durationLabel || '?';
             const validStr = st.expired ? 'EXPIRED' : `${st.remainingText} left`;
             out += `${icon} ${lock} ${k.key}\n   Panel: ${k.panel} | ${dur} | ${validStr}\n`;
@@ -1203,7 +1314,8 @@ bot.onText(/\/checkkey(?: (.+))?/, async (msg, match) => {
 
         const st = buildKeyStatus(k);
         const statusIcon = st.isPaused ? '⏸️ PAUSED' : (st.expired ? '🔴 EXPIRED' : '🟢 ACTIVE');
-        const lockIcon = k.hwid ? '🔒 LOCKED' : '🔓 UNLOCKED';
+        const isUnlimited = k.deviceLimit === 'unlimited';
+        const lockIcon = isUnlimited ? '♾️ UNLIMITED' : (k.hwid ? '🔒 LOCKED' : '🔓 UNLOCKED');
         const createdDate = k.createdAt ? new Date(k.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : '?';
         const expiresDate = new Date(k.expiry).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
 
@@ -1211,12 +1323,13 @@ bot.onText(/\/checkkey(?: (.+))?/, async (msg, match) => {
         out += `🔑 Key: ${k.key}\n`;
         out += `📦 Panel: ${k.panel || 'DEFAULT'}\n`;
         out += `📊 Status: ${statusIcon}\n`;
+        out += `📱 Device Mode: ${isUnlimited ? '♾️ Unlimited' : '🔒 1 Device'}\n`;
         out += `⏱️ Duration: ${k.durationLabel || '?'}\n`;
         out += `📅 Created: ${createdDate}\n`;
         out += `⏰ Expires: ${expiresDate}\n`;
         out += `⏳ Remaining: ${st.expired ? '0' : st.remainingText}\n`;
         out += `${lockIcon}\n`;
-        if (k.hwid) out += `🆔 HWID: ${k.hwid}\n`;
+        if (!isUnlimited && k.hwid) out += `🆔 HWID: ${k.hwid}\n`;
         out += `👤 Created by: ${k.createdBy}${k.createdBy === MAIN_OWNER_ID ? ' (Owner)' : ''}\n`;
         if (k.isPaused) out += `⏸️ Paused remaining: ${formatRemainingTime(k.pausedRemainingTime || 0)}\n`;
         out += `\n🗑️ /delkey ${k.key} to delete`;
@@ -1369,7 +1482,7 @@ bot.onText(/\/mykeys/, async (msg) => {
         keys.forEach((k, i) => {
             const st = buildKeyStatus(k);
             const icon = st.isPaused ? "⏸️" : (st.expired ? "🔴" : "🟢");
-            const lock = k.hwid ? "🔒" : "🔓";
+            const lock = k.deviceLimit === 'unlimited' ? '♾️' : (k.hwid ? "🔒" : "🔓");
             const dur = k.durationLabel || '?';
             m += `${i + 1}. ${k.key} [${k.panel || 'DEFAULT'}] | ${dur} | ${icon} ${lock}\n`;
         });
@@ -1444,7 +1557,7 @@ bot.onText(/\/resellerkeys(?: (.+))?/, async (msg, match) => {
         keys.forEach((k, i) => {
             const st = buildKeyStatus(k);
             const s = st.isPaused ? "⏸️" : (st.expired ? "🔴" : "🟢");
-            const l = k.hwid ? "🔒" : "🔓";
+            const l = k.deviceLimit === 'unlimited' ? '♾️' : (k.hwid ? "🔒" : "🔓");
             m += `${i + 1}. ${k.key} [${k.panel || 'DEFAULT'}] (${s} ${l})\n`;
         });
         bot.sendMessage(chatId, m);
@@ -1491,7 +1604,7 @@ bot.onText(/\/allkeys/, async (msg) => {
         keys.forEach((k, i) => {
             const st = buildKeyStatus(k);
             const s = st.isPaused ? "⏸️" : (st.expired ? "🔴" : "🟢");
-            const l = k.hwid ? "🔒" : "🔓";
+            const l = k.deviceLimit === 'unlimited' ? '♾️' : (k.hwid ? "🔒" : "🔓");
             m += `${i + 1}. ${k.key} [${k.panel || 'DEFAULT'}] (${s} ${l}) [${k.createdBy}]\n`;
         });
         bot.sendMessage(chatId, m);
@@ -1507,6 +1620,7 @@ bot.onText(/\/systemstats/, async (msg) => {
         const expiredKeys = await KeyModel.countDocuments({ expiry: { $lt: serverNow() }, isPaused: false });
         const activeKeys = totalKeys - expiredKeys - pausedKeysCount;
         const lockedKeys = await KeyModel.countDocuments({ hwid: { $ne: null } });
+        const unlimitedKeys = await KeyModel.countDocuments({ deviceLimit: 'unlimited' });
         const totalAdmins = await AdminModel.countDocuments();
         const maintenanceStatus = await isMaintenanceMode();
         let statsMsg = "📊 SYSTEM STATS 📊\n\n";
@@ -1515,7 +1629,8 @@ bot.onText(/\/systemstats/, async (msg) => {
         statsMsg += `🟢 Active: ${activeKeys}\n`;
         statsMsg += `⏸️ Paused: ${pausedKeysCount}\n`;
         statsMsg += `🔴 Expired: ${expiredKeys}\n`;
-        statsMsg += `🔒 Locked: ${lockedKeys}\n`;
+        statsMsg += `🔒 Locked (Single): ${lockedKeys}\n`;
+        statsMsg += `♾️ Unlimited: ${unlimitedKeys}\n`;
         statsMsg += `👥 Admins: ${totalAdmins}\n`;
         statsMsg += `📱 Online devices: ${[...activeDevices.values()].filter(d => Date.now() - d.lastSeen < DEVICE_TIMEOUT_MS).length}\n`;
         bot.sendMessage(chatId, statsMsg);
