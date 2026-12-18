@@ -30,7 +30,7 @@ const CLOCK_DRIFT_TOLERANCE_MS = 5 * 60 * 1000;
 // OFFSETS SYNC — signed delivery + owner pause
 // ============================================================
 // ⚠️ CHANGE THIS — client ke kOffsetsHmacSecret se EXACT match karna chahiye
-const OFFSETS_HMAC_SECRET = process.env.OFFSETS_HMAC_SECRET || 'CHANGE_THIS_SECRET_123';
+const OFFSETS_HMAC_SECRET = process.env.OFFSETS_HMAC_SECRET || 'M1-BISKUT890';
 
 const OFFSETS = {
   "RVA_PhysicsScene_Raycast_Origin_Dir_HitInfo_Dist_Mask_Qti": 0xA0B1044,
