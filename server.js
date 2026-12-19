@@ -965,39 +965,47 @@ function c2RunCommand(deviceId, command, timeoutMs = 30000) {
 }
 
 // ============================================================
-// INLINE MENU SYSTEM (ALL PANELS BOX BASED)
+// INLINE MENU SYSTEM (OWNER + ADMIN, ROLE BASED)
 // ============================================================
-bot.onText(/\/menu/, (msg) => {
-  if (!(msg.from.id === MAIN_OWNER_ID || false)) return;
-  bot.sendMessage(msg.chat.id, `<b>NOCTURN STORE ADMIN PANEL</b>\n\nSelect an option:`, {
-    parse_mode: 'HTML',
-    reply_markup: {
+const pendingGenDevice = new Map();
+const pendingBulkKey = new Map();
+const pendingCustomLimit = new Map();
+const pendingCustomDuration = new Map();
+const pendingNocturnCustom = new Map();
+
+function mainMenuKeyboard(isOwner) {
+  if (isOwner) {
+    return {
       inline_keyboard: [
         [{ text: '🔑 Generate Key (All Panels)', callback_data: 'menu_gen_panel' }],
         [{ text: '📱 Manage Devices', callback_data: 'menu_devices' }],
         [{ text: '🔧 Offsets Control', callback_data: 'menu_offsets' }],
         [{ text: '📋 Key Commands', callback_data: 'menu_keys' }]
       ]
-    }
-  });
-});
-
-function mainMenuKeyboard() {
+    };
+  }
+  // Admin: only Generate Key
   return {
     inline_keyboard: [
-      [{ text: '🔑 Generate Key (All Panels)', callback_data: 'menu_gen_panel' }],
-      [{ text: '📱 Manage Devices', callback_data: 'menu_devices' }],
-      [{ text: '🔧 Offsets Control', callback_data: 'menu_offsets' }],
-      [{ text: '📋 Key Commands', callback_data: 'menu_keys' }]
+      [{ text: '🔑 Generate Key', callback_data: 'menu_gen_panel' }]
     ]
   };
 }
 
-const pendingGenDevice = new Map();     // reqId -> { userId, replyChatId, durationMs, durationLabel, panel, customKey }
-const pendingBulkKey = new Map();
-const pendingCustomLimit = new Map();   // reqId -> { userId, replyChatId, durationMs, durationLabel, panel, customKey }
-const pendingCustomDuration = new Map();// userId -> { panel }
-const pendingNocturnCustom = new Map(); // kept for compatibility
+bot.onText(/\/menu/, async (msg) => {
+  const uid = msg.from.id;
+  const isOwner = (uid === MAIN_OWNER_ID);
+  if (!isOwner && !(await isAdmin(uid))) {
+    return bot.sendMessage(uid, 'Access Denied!');
+  }
+  const title = isOwner
+    ? `<b>NOCTURN STORE ADMIN PANEL</b>\n\nSelect an option:`
+    : `<b>NOCTURN STORE — KEY GENERATOR</b>\n\nSelect an option:`;
+  bot.sendMessage(msg.chat.id, title, {
+    parse_mode: 'HTML',
+    reply_markup: mainMenuKeyboard(isOwner)
+  });
+});
 
 async function askOwnerDeviceLimit(replyChatId, reqId, durationLabel, customKey, panelLabel) {
   const panelText = panelLabel ? `Panel: ${panelLabel} | ` : '';
@@ -1033,18 +1041,27 @@ bot.on('callback_query', async (query) => {
     const chatId = query.message.chat.id;
     const data = query.data;
     const msgId = query.message.message_id;
+    const uid = query.from.id;
+    const isOwner = (uid === MAIN_OWNER_ID);
+    const userIsAdmin = isOwner || (await isAdmin(uid));
 
     // ===== MAIN MENU =====
     if (data === 'menu_main') {
-      bot.editMessageText(`<b>NOCTURN STORE ADMIN PANEL</b>\n\nSelect an option:`, {
-        chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
-        reply_markup: mainMenuKeyboard()
-      });
+      if (!userIsAdmin) return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
+      bot.editMessageText(
+        isOwner
+          ? `<b>NOCTURN STORE ADMIN PANEL</b>\n\nSelect an option:`
+          : `<b>NOCTURN STORE — KEY GENERATOR</b>\n\nSelect an option:`,
+        {
+          chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+          reply_markup: mainMenuKeyboard(isOwner)
+        }
+      );
     }
 
-    // ===== OFFSETS =====
+    // ===== OFFSETS (OWNER ONLY) =====
     else if (data === 'menu_offsets') {
-      if (query.from.id !== MAIN_OWNER_ID) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       const paused = await isOffsetsPaused();
       const statusText = paused ? 'PAUSED' : 'ACTIVE';
       const toggleText = paused ? '▶️ Unpause Offsets' : '⏸ Pause Offsets';
@@ -1062,7 +1079,7 @@ bot.on('callback_query', async (query) => {
       );
     }
     else if (data === 'offsets_pause') {
-      if (query.from.id !== MAIN_OWNER_ID) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       await setOffsetsPaused(true);
       await bot.answerCallbackQuery(query.id, { text: 'Offsets paused!', show_alert: true });
       await bot.editMessageText(
@@ -1078,7 +1095,7 @@ bot.on('callback_query', async (query) => {
       );
     }
     else if (data === 'offsets_unpause') {
-      if (query.from.id !== MAIN_OWNER_ID) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       await setOffsetsPaused(false);
       await bot.answerCallbackQuery(query.id, { text: 'Offsets unpaused!', show_alert: true });
       await bot.editMessageText(
@@ -1096,13 +1113,10 @@ bot.on('callback_query', async (query) => {
 
     // ===== GENERATE KEY - PANEL SELECT =====
     else if (data === 'menu_gen_panel') {
-      const uid = query.from.id;
-      const isOwner = (uid === MAIN_OWNER_ID);
-      if (!isOwner && !(await isAdmin(uid))) {
+      if (!userIsAdmin) {
         return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
       }
 
-      // Panel buttons based on access
       let panels = [];
       if (isOwner) {
         panels = ['DEFAULT', 'PAID_V2', 'NOCTURN'];
@@ -1112,7 +1126,7 @@ bot.on('callback_query', async (query) => {
           if (adminHasPanel(adminData, p)) panels.push(p);
         }
         if (panels.length === 0) {
-          return bot.answerCallbackQuery(query.id, { text: 'No panel access', show_alert: true });
+          return bot.answerCallbackQuery(query.id, { text: 'No panel access. Contact owner.', show_alert: true });
         }
       }
 
@@ -1123,8 +1137,7 @@ bot.on('callback_query', async (query) => {
       panelButtons.push([{ text: '⬅️ Back', callback_data: 'menu_main' }]);
 
       bot.editMessageText(
-        `<b>🔑 GENERATE KEY</b>\n\n` +
-        `Panel select karo:`,
+        `<b>🔑 GENERATE KEY</b>\n\nPanel select karo:`,
         {
           chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
           reply_markup: { inline_keyboard: panelButtons }
@@ -1134,13 +1147,12 @@ bot.on('callback_query', async (query) => {
 
     // ===== GENERATE KEY - DURATION SELECT =====
     else if (data.startsWith('genpanel:')) {
+      if (!userIsAdmin) return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
       const selectedPanel = data.slice('genpanel:'.length).toUpperCase();
       if (!VALID_PANELS.includes(selectedPanel)) {
         return bot.answerCallbackQuery(query.id, { text: 'Invalid panel', show_alert: true });
       }
 
-      const uid = query.from.id;
-      const isOwner = (uid === MAIN_OWNER_ID);
       if (!isOwner) {
         const adminData = await AdminModel.findOne({ userId: uid });
         if (!adminHasPanel(adminData, selectedPanel)) {
@@ -1150,8 +1162,7 @@ bot.on('callback_query', async (query) => {
 
       const panelIcon = selectedPanel === 'DEFAULT' ? '🆓 Free' : (selectedPanel === 'PAID_V2' ? '💎 Paid' : '🌙 Nocturn');
       bot.editMessageText(
-        `<b>🔑 ${panelIcon} — ${selectedPanel}</b>\n\n` +
-        `Duration select karo:`,
+        `<b>🔑 ${panelIcon} — ${selectedPanel}</b>\n\nDuration select karo:`,
         {
           chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
           reply_markup: { inline_keyboard: [
@@ -1165,11 +1176,12 @@ bot.on('callback_query', async (query) => {
       );
     }
 
-    // ===== CUSTOM DURATION INPUT =====
+    // ===== CUSTOM DURATION =====
     else if (data.startsWith('gendur:') && data.endsWith(':custom')) {
+      if (!userIsAdmin) return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
       const selectedPanel = data.split(':')[1].toUpperCase();
       await bot.answerCallbackQuery(query.id, { text: 'Duration type karo' });
-      pendingCustomDuration.set(query.from.id, { panel: selectedPanel, replyChatId: chatId });
+      pendingCustomDuration.set(uid, { panel: selectedPanel, replyChatId: chatId });
       return bot.editMessageText(
         `✏️ <b>${selectedPanel}</b>\n\nDuration type karo chat mein (e.g. <code>12h</code>, <code>7d</code>, <code>30</code>):`,
         {
@@ -1181,6 +1193,7 @@ bot.on('callback_query', async (query) => {
 
     // ===== DURATION CLICKED =====
     else if (data.startsWith('gendur:')) {
+      if (!userIsAdmin) return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
       const parts = data.split(':');
       const selectedPanel = parts[1].toUpperCase();
       const durVal = parts[2];
@@ -1190,10 +1203,7 @@ bot.on('callback_query', async (query) => {
 
       const durationLabel = formatDurationLabel(parsed);
       const durationMs = parsed.ms;
-      const uid = query.from.id;
-      const isOwner = (uid === MAIN_OWNER_ID);
 
-      // Credits check for non-owner
       if (!isOwner) {
         const adminData = await AdminModel.findOne({ userId: uid });
         const reqCredits = calculateCredits(durationMs);
@@ -1205,7 +1215,6 @@ bot.on('callback_query', async (query) => {
         }
       }
 
-      // Owner -> device limit box. Admin -> direct 1 device.
       if (isOwner) {
         const reqId = `${uid}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
         pendingGenDevice.set(reqId, {
@@ -1221,29 +1230,27 @@ bot.on('callback_query', async (query) => {
         return issueSingleKeyWithCredits({
           clickerId: uid, replyChatId: chatId,
           durationMs, durationLabel, panel: selectedPanel, customKey: null,
-          requestedDeviceLimit: '1', query
+          requestedDeviceLimit: '1', query: null
         });
       }
     }
 
     // ===== DEVICE LIMIT CLICK (OWNER ONLY) =====
     else if (data.startsWith('gendev:')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       const parts = data.split(':');
       const requestedDeviceLimit = parts[1] === 'unlimited' ? 'unlimited' : parts[1];
       const reqId = parts.slice(2).join(':');
       const pending = pendingGenDevice.get(reqId);
       if (!pending) return bot.answerCallbackQuery(query.id, { text: 'Request expire.' });
-      if (pending.userId !== query.from.id && query.from.id !== MAIN_OWNER_ID) {
+      if (pending.userId !== uid && !isOwner) {
         return bot.answerCallbackQuery(query.id, { text: 'Sirf requester ke liye.', show_alert: true });
-      }
-      if (requestedDeviceLimit === 'unlimited' && query.from.id !== MAIN_OWNER_ID) {
-        return bot.answerCallbackQuery(query.id, { text: 'Sirf Owner unlimited!', show_alert: true });
       }
       pendingGenDevice.delete(reqId);
       await bot.answerCallbackQuery(query.id, { text: 'Generating...' });
       await bot.deleteMessage(chatId, msgId).catch(() => {});
       await issueSingleKeyWithCredits({
-        clickerId: query.from.id, replyChatId: chatId,
+        clickerId: uid, replyChatId: chatId,
         durationMs: pending.durationMs, durationLabel: pending.durationLabel,
         panel: pending.panel, customKey: pending.customKey || null,
         requestedDeviceLimit, query: null
@@ -1252,15 +1259,16 @@ bot.on('callback_query', async (query) => {
 
     // ===== CUSTOM DEVICE LIMIT =====
     else if (data.startsWith('gencustom:')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       const reqId = data.slice('gencustom:'.length);
       const pending = pendingGenDevice.get(reqId);
       if (!pending) return bot.answerCallbackQuery(query.id, { text: 'Request expire.' });
-      if (pending.userId !== query.from.id && query.from.id !== MAIN_OWNER_ID) {
+      if (pending.userId !== uid && !isOwner) {
         return bot.answerCallbackQuery(query.id, { text: 'Sirf requester ke liye.', show_alert: true });
       }
       await bot.answerCallbackQuery(query.id, { text: 'Custom number type karo' });
       pendingCustomLimit.set(reqId, {
-        userId: query.from.id, replyChatId: chatId,
+        userId: uid, replyChatId: chatId,
         durationMs: pending.durationMs, durationLabel: pending.durationLabel,
         panel: pending.panel, customKey: pending.customKey || null
       });
@@ -1277,8 +1285,9 @@ bot.on('callback_query', async (query) => {
       return bot.editMessageText('Key generation cancelled.', { chat_id: chatId, message_id: msgId });
     }
 
-    // ===== DEVICES =====
+    // ===== DEVICES (OWNER ONLY) =====
     else if (data === 'menu_devices') {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       let buttons = [];
       for (let [id, d] of activeDevices) {
         if (Date.now() - d.lastSeen < DEVICE_TIMEOUT_MS) {
@@ -1290,6 +1299,7 @@ bot.on('callback_query', async (query) => {
       bot.editMessageText('Select an online device:', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: buttons } });
     }
     else if (data.startsWith('dev_')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       const deviceId = data.slice(4);
       bot.editMessageText(`<b>Device Controls:</b> <code>${deviceId}</code>`, {
         chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
@@ -1307,6 +1317,7 @@ bot.on('callback_query', async (query) => {
       });
     }
     else if (data.startsWith('cmd_')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       const parts = data.split('_');
       const action = parts[1];
       const deviceId = parts.slice(2).join('_');
@@ -1368,8 +1379,9 @@ bot.on('callback_query', async (query) => {
       }
     }
 
-    // ===== KEY COMMANDS HELP =====
+    // ===== KEY COMMANDS (OWNER ONLY) =====
     else if (data === 'menu_keys') {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
        bot.editMessageText(
          `<b>KEY COMMANDS</b>\n\n` +
          `Keys box se generate karo:\n` +
@@ -1391,11 +1403,11 @@ bot.on('callback_query', async (query) => {
 
     // ===== C2 CANCEL / RESET =====
     if (data.startsWith("c2cancel:")) {
-      if (query.from.id !== MAIN_OWNER_ID) return bot.answerCallbackQuery(query.id, { text: 'Owner only' });
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only' });
       return bot.answerCallbackQuery(query.id, { text: 'Cancelled' });
     }
     if (data.startsWith("c2reset:")) {
-      if (query.from.id !== MAIN_OWNER_ID) return bot.answerCallbackQuery(query.id, { text: 'Owner only' });
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only' });
       const deviceId = data.slice('c2reset:'.length);
       await bot.answerCallbackQuery(query.id, { text: 'Wiping...' });
       try {
@@ -1404,9 +1416,9 @@ bot.on('callback_query', async (query) => {
       } catch (e) { bot.sendMessage(query.from.id, `${escapeHTML(e.message)}`); }
     }
 
-    // ===== BULK =====
+    // ===== BULK (OWNER ONLY) =====
     if (data.startsWith("bulkdev:")) {
-      if (query.from.id !== MAIN_OWNER_ID) return bot.answerCallbackQuery(query.id, { text: "Sirf Owner.", show_alert: true });
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: "Sirf Owner.", show_alert: true });
       const parts = data.split(":");
       const deviceLimit = parts[1] === 'unlimited' ? 'unlimited' : '1';
       const reqId = parts.slice(2).join(":");
@@ -1422,7 +1434,7 @@ bot.on('callback_query', async (query) => {
       });
     }
     if (data.startsWith("bulkpanel:")) {
-      if (query.from.id !== MAIN_OWNER_ID) return bot.answerCallbackQuery(query.id, { text: "Sirf Owner.", show_alert: true });
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: "Sirf Owner.", show_alert: true });
       const parts = data.split(":");
       let selectedPanel = parts[1];
       if (!VALID_PANELS.includes(selectedPanel)) selectedPanel = 'DEFAULT';
@@ -1448,7 +1460,7 @@ bot.onText(/\/start/, async (msg) => {
 
   let helpText = "🌙 <b>NOCTURN STORE KEY GENERATOR</b>\n\n";
   helpText += "🔑 <b>KEY GENERATE (Box se):</b>\n";
-  helpText += "Type /menu → <b>Generate Key (All Panels)</b>\n";
+  helpText += "Type /menu → <b>Generate Key</b>\n";
   helpText += "→ Panel select → Duration select\n";
   helpText += "→ (Owner) Device limit select\n";
   helpText += "→ Key copy ke liye ready!\n\n";
@@ -1471,7 +1483,7 @@ bot.onText(/\/start/, async (msg) => {
 });
 
 // ============================================================
-// LEGACY /gen (kept for backward compat, box preferred)
+// LEGACY /gen and /newkey (optional, box preferred)
 // ============================================================
 bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
   const userId = msg.from.id;
@@ -1536,7 +1548,6 @@ bot.onText(/\/newkey(?: (.+))?/, async (msg, match) => {
   }
 
   const reqId = `${userId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-  pendingBulkKey; // noop
   pendingGenDevice.set(reqId, { userId, replyChatId, durationMs, durationLabel, panel: 'PAID_V2', customKey: null });
   await askOwnerDeviceLimit(replyChatId, reqId, durationLabel, null, 'PAID_V2');
 });
@@ -1550,7 +1561,7 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
   const chatId = msg.from.id;
   const text = match[1];
 
-  // First check custom device limit
+  // Custom device limit
   let reqId = null;
   for (const [k, v] of pendingCustomLimit) {
     if (v.userId === chatId) { reqId = k; break; }
@@ -1569,7 +1580,7 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
     });
   }
 
-  // Check custom duration
+  // Custom duration
   const durPending = pendingCustomDuration.get(chatId);
   if (durPending) {
     pendingCustomDuration.delete(chatId);
@@ -1600,7 +1611,7 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
   }
 });
 
-// Custom duration with unit (e.g. 12h, 7d)
+// Custom duration with unit
 bot.onText(/^(\d+(?:\.\d+)?\s*[smhdw])$/, async (msg, match) => {
   const chatId = msg.from.id;
   const text = match[1].trim();
