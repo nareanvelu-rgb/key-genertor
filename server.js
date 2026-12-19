@@ -264,7 +264,7 @@ app.use(cors());
 app.use(bodyParser.json({ limit: '50mb' }));
 
 app.get('/', (req, res) => {
-  res.status(200).send('Nocturn Store Bot & License Server is Active and Running!');
+  res.status(200).send('Biskut Key Generator Bot & License Server is Active and Running!');
 });
 
 // ============================================================
@@ -292,7 +292,9 @@ const keySchema = new mongoose.Schema({
 const adminSchema = new mongoose.Schema({
   userId: { type: Number, required: true, unique: true },
   credits: { type: Number, default: 0 },
-  panels: { type: [String], default: ['DEFAULT'] }
+  panels: { type: [String], default: ['DEFAULT'] },
+  addedAt: { type: Number, default: () => Date.now() },
+  lastActiveAt: { type: Number, default: 0 }
 });
 
 const settingSchema = new mongoose.Schema({
@@ -965,26 +967,28 @@ function c2RunCommand(deviceId, command, timeoutMs = 30000) {
 }
 
 // ============================================================
-// INLINE MENU SYSTEM (OWNER + ADMIN, ROLE BASED)
+// INLINE MENU SYSTEM
 // ============================================================
 const pendingGenDevice = new Map();
 const pendingBulkKey = new Map();
 const pendingCustomLimit = new Map();
 const pendingCustomDuration = new Map();
-const pendingNocturnCustom = new Map();
+const pendingAdminAdd = new Map();      // ownerId -> { step }
+const pendingAdminCredits = new Map();  // ownerId -> { adminId }
+const pendingAdminPanels = new Map();   // ownerId -> { adminId }  (multi-select)
 
 function mainMenuKeyboard(isOwner) {
   if (isOwner) {
     return {
       inline_keyboard: [
-        [{ text: '🔑 Generate Key (All Panels)', callback_data: 'menu_gen_panel' }],
+        [{ text: '🔑 Generate Key', callback_data: 'menu_gen_panel' }],
+        [{ text: '👥 Admin Monitor', callback_data: 'menu_admins' }],
         [{ text: '📱 Manage Devices', callback_data: 'menu_devices' }],
         [{ text: '🔧 Offsets Control', callback_data: 'menu_offsets' }],
-        [{ text: '📋 Key Commands', callback_data: 'menu_keys' }]
+        [{ text: '📋 Commands', callback_data: 'menu_keys' }]
       ]
     };
   }
-  // Admin: only Generate Key
   return {
     inline_keyboard: [
       [{ text: '🔑 Generate Key', callback_data: 'menu_gen_panel' }]
@@ -999,8 +1003,8 @@ bot.onText(/\/menu/, async (msg) => {
     return bot.sendMessage(uid, 'Access Denied!');
   }
   const title = isOwner
-    ? `<b>NOCTURN STORE ADMIN PANEL</b>\n\nSelect an option:`
-    : `<b>NOCTURN STORE — KEY GENERATOR</b>\n\nSelect an option:`;
+    ? `<b>BISKUT KEY GENERATOR — ADMIN PANEL</b>\n\nSelect an option:`
+    : `<b>BISKUT KEY GENERATOR</b>\n\nSelect an option:`;
   bot.sendMessage(msg.chat.id, title, {
     parse_mode: 'HTML',
     reply_markup: mainMenuKeyboard(isOwner)
@@ -1050,8 +1054,8 @@ bot.on('callback_query', async (query) => {
       if (!userIsAdmin) return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
       bot.editMessageText(
         isOwner
-          ? `<b>NOCTURN STORE ADMIN PANEL</b>\n\nSelect an option:`
-          : `<b>NOCTURN STORE — KEY GENERATOR</b>\n\nSelect an option:`,
+          ? `<b>BISKUT KEY GENERATOR — ADMIN PANEL</b>\n\nSelect an option:`
+          : `<b>BISKUT KEY GENERATOR</b>\n\nSelect an option:`,
         {
           chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
           reply_markup: mainMenuKeyboard(isOwner)
@@ -1059,7 +1063,7 @@ bot.on('callback_query', async (query) => {
       );
     }
 
-    // ===== OFFSETS (OWNER ONLY) =====
+    // ===== OFFSETS =====
     else if (data === 'menu_offsets') {
       if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       const paused = await isOffsetsPaused();
@@ -1111,11 +1115,224 @@ bot.on('callback_query', async (query) => {
       );
     }
 
+    // ===== ADMIN MONITOR (OWNER) =====
+    else if (data === 'menu_admins') {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      const admins = await AdminModel.find({}).sort({ addedAt: -1 });
+      const total = admins.length;
+      const totalCredits = admins.reduce((s, a) => s + (a.credits || 0), 0);
+
+      let text = `<b>👥 ADMIN MONITOR</b>\n\n`;
+      text += `Total Admins: <b>${total}</b>\n`;
+      text += `Total Credits: <b>${totalCredits}</b>\n\n`;
+      text += `Select admin to review:`;
+
+      const buttons = [];
+      for (const adm of admins.slice(0, 20)) {
+        const panelsShort = (adm.panels || []).map(p => p === 'DEFAULT' ? 'F' : (p === 'PAID_V2' ? 'P' : (p === 'NOCTURN' ? 'N' : p))).join('');
+        buttons.push([{ text: `${adm.userId} | ${adm.credits}cr | ${panelsShort}`, callback_data: `admview:${adm.userId}` }]);
+      }
+      buttons.push([{ text: '➕ Add New Admin', callback_data: 'adm_add_start' }]);
+      buttons.push([{ text: '🔄 Refresh', callback_data: 'menu_admins' }]);
+      buttons.push([{ text: '⬅️ Back', callback_data: 'menu_main' }]);
+
+      bot.editMessageText(text, {
+        chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: buttons }
+      });
+    }
+
+    // ===== VIEW SINGLE ADMIN =====
+    else if (data.startsWith('admview:')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      const targetId = parseInt(data.slice('admview:'.length), 10);
+      const adm = await AdminModel.findOne({ userId: targetId });
+      if (!adm) return bot.answerCallbackQuery(query.id, { text: 'Admin not found', show_alert: true });
+
+      const keyCount = await KeyModel.countDocuments({ createdBy: targetId });
+      const activeKeys = await KeyModel.countDocuments({ createdBy: targetId, expiry: { $gt: serverNow() }, isPaused: false });
+      const pausedKeys = await KeyModel.countDocuments({ createdBy: targetId, isPaused: true });
+      const lastActive = adm.lastActiveAt ? new Date(adm.lastActiveAt).toISOString() : 'Never';
+
+      // Panel tokens with icons
+      const panelTokens = (adm.panels || []).map(p => {
+        if (p === 'DEFAULT') return '🆓 Free';
+        if (p === 'PAID_V2') return '💎 Paid';
+        if (p === 'NOCTURN') return '🌙 Nocturn';
+        if (p === 'ALL') return '♾ ALL';
+        return p;
+      });
+
+      let text = `<b>👤 ADMIN REVIEW</b>\n\n`;
+      text += `<b>User ID:</b> <code>${adm.userId}</code>\n`;
+      text += `<b>Credits:</b> ${adm.credits}\n`;
+      text += `<b>Panels:</b> ${panelTokens.length ? panelTokens.join(', ') : '❌ None'}\n`;
+      text += `<b>Added:</b> ${new Date(adm.addedAt).toISOString().split('T')[0]}\n`;
+      text += `<b>Last Active:</b> ${lastActive}\n\n`;
+      text += `<b>Keys Stats:</b>\n`;
+      text += `Total: ${keyCount}\n`;
+      text += `Active: ${activeKeys}\n`;
+      text += `Paused: ${pausedKeys}\n\n`;
+
+      // Panel toggle buttons
+      const toggleButtons = [];
+      for (const p of VALID_PANELS) {
+        const has = (adm.panels || []).map(x => x.toUpperCase()).includes(p);
+        const icon = p === 'DEFAULT' ? '🆓' : (p === 'PAID_V2' ? '💎' : '🌙');
+        toggleButtons.push([{ text: `${has ? '✅' : '❌'} ${icon} ${p}`, callback_data: `admtoggle:${targetId}:${p}` }]);
+      }
+
+      const buttons = [
+        ...toggleButtons,
+        [
+          { text: '💳 + Credits', callback_data: `adm_addcredits:${targetId}` },
+          { text: '💳 - Credits', callback_data: `adm_subcredits:${targetId}` }
+        ],
+        [{ text: '📋 View Keys', callback_data: `adm_keys:${targetId}` }],
+        [{ text: '🗑 Remove Admin', callback_data: `adm_remove:${targetId}` }],
+        [{ text: '⬅️ Back', callback_data: 'menu_admins' }]
+      ];
+
+      bot.editMessageText(text, {
+        chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: buttons }
+      });
+    }
+
+    // ===== TOGGLE PANEL =====
+    else if (data.startsWith('admtoggle:')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      const parts = data.split(':');
+      const targetId = parseInt(parts[1], 10);
+      const panel = parts[2].toUpperCase();
+      if (!VALID_PANELS.includes(panel)) return bot.answerCallbackQuery(query.id, { text: 'Invalid panel', show_alert: true });
+
+      const adm = await AdminModel.findOne({ userId: targetId });
+      if (!adm) return bot.answerCallbackQuery(query.id, { text: 'Admin not found', show_alert: true });
+
+      let panels = (adm.panels || []).map(p => p.toUpperCase());
+      // Remove ALL if present
+      panels = panels.filter(p => p !== 'ALL');
+      if (panels.includes(panel)) {
+        panels = panels.filter(p => p !== panel);
+      } else {
+        panels.push(panel);
+      }
+      adm.panels = panels;
+      await adm.save();
+
+      const has = panels.includes(panel);
+      await bot.answerCallbackQuery(query.id, { text: `${panel} ${has ? 'added' : 'removed'}` });
+
+      // Refresh admin view
+      const keyCount = await KeyModel.countDocuments({ createdBy: targetId });
+      const activeKeys = await KeyModel.countDocuments({ createdBy: targetId, expiry: { $gt: serverNow() }, isPaused: false });
+      const pausedKeys = await KeyModel.countDocuments({ createdBy: targetId, isPaused: true });
+      const lastActive = adm.lastActiveAt ? new Date(adm.lastActiveAt).toISOString() : 'Never';
+      const panelTokens = adm.panels.map(p => {
+        if (p === 'DEFAULT') return '🆓 Free';
+        if (p === 'PAID_V2') return '💎 Paid';
+        if (p === 'NOCTURN') return '🌙 Nocturn';
+        return p;
+      });
+      let text = `<b>👤 ADMIN REVIEW</b>\n\n`;
+      text += `<b>User ID:</b> <code>${adm.userId}</code>\n`;
+      text += `<b>Credits:</b> ${adm.credits}\n`;
+      text += `<b>Panels:</b> ${panelTokens.length ? panelTokens.join(', ') : '❌ None'}\n`;
+      text += `<b>Added:</b> ${new Date(adm.addedAt).toISOString().split('T')[0]}\n`;
+      text += `<b>Last Active:</b> ${lastActive}\n\n`;
+      text += `<b>Keys Stats:</b>\nTotal: ${keyCount} | Active: ${activeKeys} | Paused: ${pausedKeys}\n`;
+
+      const toggleButtons = [];
+      for (const p of VALID_PANELS) {
+        const has2 = adm.panels.map(x => x.toUpperCase()).includes(p);
+        const icon = p === 'DEFAULT' ? '🆓' : (p === 'PAID_V2' ? '💎' : '🌙');
+        toggleButtons.push([{ text: `${has2 ? '✅' : '❌'} ${icon} ${p}`, callback_data: `admtoggle:${targetId}:${p}` }]);
+      }
+      const buttons = [
+        ...toggleButtons,
+        [
+          { text: '💳 + Credits', callback_data: `adm_addcredits:${targetId}` },
+          { text: '💳 - Credits', callback_data: `adm_subcredits:${targetId}` }
+        ],
+        [{ text: '📋 View Keys', callback_data: `adm_keys:${targetId}` }],
+        [{ text: '🗑 Remove Admin', callback_data: `adm_remove:${targetId}` }],
+        [{ text: '⬅️ Back', callback_data: 'menu_admins' }]
+      ];
+      return bot.editMessageText(text, {
+        chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: buttons }
+      });
+    }
+
+    // ===== ADD/SUB CREDITS =====
+    else if (data.startsWith('adm_addcredits:')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      const targetId = parseInt(data.slice('adm_addcredits:'.length), 10);
+      await bot.answerCallbackQuery(query.id, { text: 'Credits amount type karo' });
+      pendingAdminCredits.set(uid, { adminId: targetId, op: 'add', replyChatId: chatId });
+      return bot.sendMessage(chatId, `💳 <b>Add Credits</b> for <code>${targetId}</code>\n\nAmount type karo (e.g. <code>100</code>):`, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '❌ Cancel', callback_data: `admview:${targetId}` }]] }
+      });
+    }
+    else if (data.startsWith('adm_subcredits:')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      const targetId = parseInt(data.slice('adm_subcredits:'.length), 10);
+      await bot.answerCallbackQuery(query.id, { text: 'Credits amount type karo' });
+      pendingAdminCredits.set(uid, { adminId: targetId, op: 'sub', replyChatId: chatId });
+      return bot.sendMessage(chatId, `💳 <b>Remove Credits</b> from <code>${targetId}</code>\n\nAmount type karo (e.g. <code>50</code>):`, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '❌ Cancel', callback_data: `admview:${targetId}` }]] }
+      });
+    }
+
+    // ===== VIEW ADMIN KEYS =====
+    else if (data.startsWith('adm_keys:')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      const targetId = parseInt(data.slice('adm_keys:'.length), 10);
+      const keys = await KeyModel.find({ createdBy: targetId }).sort({ createdAt: -1 }).limit(20);
+      if (keys.length === 0) return bot.answerCallbackQuery(query.id, { text: 'No keys', show_alert: true });
+
+      let text = `<b>📋 Recent Keys by <code>${targetId}</code></b>\n\n`;
+      keys.forEach((k, i) => {
+        const st = buildKeyStatus(k);
+        const s = st.isPaused ? '⏸' : (st.expired ? '❌' : '✅');
+        const l = deviceLimitLabel(k.deviceLimit);
+        text += `${i + 1}. ${s} <code>${k.key}</code>\n   [${k.panel}] ${k.durationLabel || '?'} | ${l}\n`;
+      });
+      return bot.editMessageText(text, {
+        chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '⬅️ Back', callback_data: `admview:${targetId}` }]] }
+      });
+    }
+
+    // ===== REMOVE ADMIN =====
+    else if (data.startsWith('adm_remove:')) {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      const targetId = parseInt(data.slice('adm_remove:'.length), 10);
+      await AdminModel.findOneAndDelete({ userId: targetId });
+      await bot.answerCallbackQuery(query.id, { text: 'Admin removed', show_alert: true });
+      return bot.editMessageText(`✅ Admin <code>${targetId}</code> removed.`, {
+        chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '⬅️ Back to Admins', callback_data: 'menu_admins' }]] }
+      });
+    }
+
+    // ===== ADD NEW ADMIN =====
+    else if (data === 'adm_add_start') {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      await bot.answerCallbackQuery(query.id, { text: 'User ID type karo' });
+      pendingAdminAdd.set(uid, { step: 'id', replyChatId: chatId });
+      return bot.sendMessage(chatId, `<b>➕ Add New Admin</b>\n\nUser ID type karo (numeric):`, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '❌ Cancel', callback_data: 'menu_admins' }]] }
+      });
+    }
+
     // ===== GENERATE KEY - PANEL SELECT =====
     else if (data === 'menu_gen_panel') {
-      if (!userIsAdmin) {
-        return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
-      }
+      if (!userIsAdmin) return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
 
       let panels = [];
       if (isOwner) {
@@ -1136,16 +1353,13 @@ bot.on('callback_query', async (query) => {
       }]);
       panelButtons.push([{ text: '⬅️ Back', callback_data: 'menu_main' }]);
 
-      bot.editMessageText(
-        `<b>🔑 GENERATE KEY</b>\n\nPanel select karo:`,
-        {
-          chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
-          reply_markup: { inline_keyboard: panelButtons }
-        }
-      );
+      bot.editMessageText(`<b>🔑 GENERATE KEY</b>\n\nPanel select karo:`, {
+        chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: panelButtons }
+      });
     }
 
-    // ===== GENERATE KEY - DURATION SELECT =====
+    // ===== DURATION SELECT =====
     else if (data.startsWith('genpanel:')) {
       if (!userIsAdmin) return bot.answerCallbackQuery(query.id, { text: 'Unauthorized', show_alert: true });
       const selectedPanel = data.slice('genpanel:'.length).toUpperCase();
@@ -1235,7 +1449,7 @@ bot.on('callback_query', async (query) => {
       }
     }
 
-    // ===== DEVICE LIMIT CLICK (OWNER ONLY) =====
+    // ===== DEVICE LIMIT (OWNER) =====
     else if (data.startsWith('gendev:')) {
       if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       const parts = data.split(':');
@@ -1263,9 +1477,6 @@ bot.on('callback_query', async (query) => {
       const reqId = data.slice('gencustom:'.length);
       const pending = pendingGenDevice.get(reqId);
       if (!pending) return bot.answerCallbackQuery(query.id, { text: 'Request expire.' });
-      if (pending.userId !== uid && !isOwner) {
-        return bot.answerCallbackQuery(query.id, { text: 'Sirf requester ke liye.', show_alert: true });
-      }
       await bot.answerCallbackQuery(query.id, { text: 'Custom number type karo' });
       pendingCustomLimit.set(reqId, {
         userId: uid, replyChatId: chatId,
@@ -1285,7 +1496,7 @@ bot.on('callback_query', async (query) => {
       return bot.editMessageText('Key generation cancelled.', { chat_id: chatId, message_id: msgId });
     }
 
-    // ===== DEVICES (OWNER ONLY) =====
+    // ===== DEVICES (OWNER) =====
     else if (data === 'menu_devices') {
       if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
       let buttons = [];
@@ -1379,13 +1590,13 @@ bot.on('callback_query', async (query) => {
       }
     }
 
-    // ===== KEY COMMANDS (OWNER ONLY) =====
+    // ===== COMMANDS HELP =====
     else if (data === 'menu_keys') {
       if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
        bot.editMessageText(
-         `<b>KEY COMMANDS</b>\n\n` +
+         `<b>📋 COMMANDS</b>\n\n` +
          `Keys box se generate karo:\n` +
-         `🔑 Generate Key (All Panels) → Panel → Duration\n\n` +
+         `🔑 Generate Key → Panel → Duration\n\n` +
          `Extra commands:\n` +
          `/findkey <text> — search\n` +
          `/checkkey <KEY> — details\n` +
@@ -1401,7 +1612,7 @@ bot.on('callback_query', async (query) => {
       );
     }
 
-    // ===== C2 CANCEL / RESET =====
+    // ===== C2 =====
     if (data.startsWith("c2cancel:")) {
       if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only' });
       return bot.answerCallbackQuery(query.id, { text: 'Cancelled' });
@@ -1416,7 +1627,7 @@ bot.on('callback_query', async (query) => {
       } catch (e) { bot.sendMessage(query.from.id, `${escapeHTML(e.message)}`); }
     }
 
-    // ===== BULK (OWNER ONLY) =====
+    // ===== BULK =====
     if (data.startsWith("bulkdev:")) {
       if (!isOwner) return bot.answerCallbackQuery(query.id, { text: "Sirf Owner.", show_alert: true });
       const parts = data.split(":");
@@ -1452,17 +1663,16 @@ bot.on('callback_query', async (query) => {
 });
 
 // ============================================================
-// LEGACY HELP
+// START HELP (BISKUT)
 // ============================================================
 bot.onText(/\/start/, async (msg) => {
   const chatId = msg.from.id;
   if (!(await isAdmin(chatId))) return bot.sendMessage(chatId, "Access Denied!");
 
-  let helpText = "🌙 <b>NOCTURN STORE KEY GENERATOR</b>\n\n";
-  helpText += "🔑 <b>KEY GENERATE (Box se):</b>\n";
+  let helpText = "🍪 <b>BISKUT KEY GENERATOR</b>\n\n";
+  helpText += "🔑 <b>KEY GENERATE:</b>\n";
   helpText += "Type /menu → <b>Generate Key</b>\n";
   helpText += "→ Panel select → Duration select\n";
-  helpText += "→ (Owner) Device limit select\n";
   helpText += "→ Key copy ke liye ready!\n\n";
   helpText += "📋 <b>EXTRA COMMANDS:</b>\n";
   helpText += "- /findkey [text]\n";
@@ -1472,10 +1682,10 @@ bot.onText(/\/start/, async (msg) => {
   helpText += "- /mykeys, /mycredits\n\n";
   if (chatId === MAIN_OWNER_ID) {
     helpText += "👑 <b>OWNER:</b>\n";
+    helpText += "- /menu → Admin Monitor\n";
     helpText += "- /menu → Offsets Control\n";
     helpText += "- /maintenance on|off|status\n";
     helpText += "- /bulk [count] [duration]\n";
-    helpText += "- /addadmin, /addcredits, /setpanels\n";
     helpText += "- /systemstats, /allkeys, /broadcast\n";
     helpText += "- /devices, /screenshot, /lock, /unlock\n";
   }
@@ -1483,7 +1693,7 @@ bot.onText(/\/start/, async (msg) => {
 });
 
 // ============================================================
-// LEGACY /gen and /newkey (optional, box preferred)
+// LEGACY COMMANDS
 // ============================================================
 bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
   const userId = msg.from.id;
@@ -1497,7 +1707,7 @@ bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
     if (parts.length === 2) {
       customKey = parts[0].toUpperCase();
       parsed = parseDuration(parts[1]);
-      if (!parsed) return bot.sendMessage(replyChatId, "Invalid duration. Examples: 5h, 7d, 30, 2w, 30m");
+      if (!parsed) return bot.sendMessage(replyChatId, "Invalid duration.");
     } else if (parts.length === 1) {
       const attempt = parseDuration(parts[0]);
       if (attempt) parsed = attempt;
@@ -1512,13 +1722,8 @@ bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
   if (userId !== MAIN_OWNER_ID) {
     try {
       const adminData = await AdminModel.findOne({ userId });
-      if (!adminData || adminData.credits < requiredCredits) {
-        const cc = adminData ? adminData.credits : 0;
-        return bot.sendMessage(replyChatId, `Insufficient Credits!\nNeed: ${requiredCredits}\nHave: ${cc}`);
-      }
-      if (!adminHasPanel(adminData, 'DEFAULT')) {
-        return bot.sendMessage(replyChatId, `You don't have access to generate DEFAULT keys.\nContact owner.`);
-      }
+      if (!adminData || adminData.credits < requiredCredits) return bot.sendMessage(replyChatId, `Insufficient Credits!`);
+      if (!adminHasPanel(adminData, 'DEFAULT')) return bot.sendMessage(replyChatId, `No DEFAULT access.`);
     } catch (e) { return bot.sendMessage(replyChatId, "DB error."); }
     return issueSingleKeyWithCredits({ clickerId: userId, replyChatId, durationMs, durationLabel, panel: 'DEFAULT', customKey: customKey || null, requestedDeviceLimit: '1' });
   }
@@ -1540,10 +1745,8 @@ bot.onText(/\/newkey(?: (.+))?/, async (msg, match) => {
 
   if (userId !== MAIN_OWNER_ID) {
     const adminData = await AdminModel.findOne({ userId });
-    if (!adminData || adminData.credits < requiredCredits) return bot.sendMessage(replyChatId, `Insufficient Credits!\nNeed: ${requiredCredits}`);
-    if (!adminHasPanel(adminData, 'PAID_V2')) {
-      return bot.sendMessage(replyChatId, `You don't have access to generate PAID_V2 keys.\nContact owner.`);
-    }
+    if (!adminData || adminData.credits < requiredCredits) return bot.sendMessage(replyChatId, `Insufficient Credits!`);
+    if (!adminHasPanel(adminData, 'PAID_V2')) return bot.sendMessage(replyChatId, `No PAID_V2 access.`);
     return issueSingleKeyWithCredits({ clickerId: userId, replyChatId, durationMs, durationLabel, panel: 'PAID_V2', customKey: null, requestedDeviceLimit: '1' });
   }
 
@@ -1552,14 +1755,73 @@ bot.onText(/\/newkey(?: (.+))?/, async (msg, match) => {
   await askOwnerDeviceLimit(replyChatId, reqId, durationLabel, null, 'PAID_V2');
 });
 
-// /gennocturn REMOVED — Nocturn key box se banti hai
-
 // ============================================================
-// CUSTOM TEXT INPUT HANDLERS
+// CUSTOM TEXT INPUTS
 // ============================================================
 bot.onText(/^(\d+)$/, async (msg, match) => {
   const chatId = msg.from.id;
   const text = match[1];
+  const isOwner = (chatId === MAIN_OWNER_ID);
+
+  // Admin add flow
+  if (isOwner && pendingAdminAdd.has(chatId)) {
+    const st = pendingAdminAdd.get(chatId);
+    if (st.step === 'id') {
+      const targetId = parseInt(text, 10);
+      if (!targetId || isNaN(targetId)) return bot.sendMessage(chatId, 'Invalid ID.');
+      // Check if already admin
+      const existing = await AdminModel.findOne({ userId: targetId });
+      if (existing) {
+        pendingAdminAdd.delete(chatId);
+        return bot.sendMessage(chatId, `⚠️ <code>${targetId}</code> is already an admin.`, {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: '⬅️ Back', callback_data: 'menu_admins' }]] }
+        });
+      }
+      st.step = 'credits';
+      st.targetId = targetId;
+      pendingAdminAdd.set(chatId, st);
+      return bot.sendMessage(chatId, `💳 Initial credits type karo for <code>${targetId}</code> (e.g. <code>500</code>):`, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '❌ Cancel', callback_data: 'menu_admins' }]] }
+      });
+    }
+    if (st.step === 'credits') {
+      const credits = parseInt(text, 10) || 0;
+      const targetId = st.targetId;
+      pendingAdminAdd.delete(chatId);
+      try {
+        await AdminModel.create({ userId: targetId, credits, panels: ['DEFAULT'] });
+        await bot.sendMessage(chatId, `✅ <b>Admin Added!</b>\n\nID: <code>${targetId}</code>\nCredits: ${credits}\nPanels: 🆓 Free (default)\n\nAb panel toggle karke customize karo.`, {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: '👤 Review Admin', callback_data: `admview:${targetId}` }, { text: '⬅️ Admins', callback_data: 'menu_admins' }]] }
+        });
+      } catch (e) {
+        await bot.sendMessage(chatId, 'Error: Already admin or DB error.');
+      }
+      return;
+    }
+  }
+
+  // Credits add/sub flow
+  if (isOwner && pendingAdminCredits.has(chatId)) {
+    const st = pendingAdminCredits.get(chatId);
+    pendingAdminCredits.delete(chatId);
+    const amount = parseInt(text, 10);
+    if (!amount || amount < 1) return bot.sendMessage(chatId, 'Invalid amount.');
+    const adm = await AdminModel.findOne({ userId: st.adminId });
+    if (!adm) return bot.sendMessage(chatId, 'Admin not found.');
+    if (st.op === 'add') adm.credits += amount;
+    else {
+      adm.credits = Math.max(0, adm.credits - amount);
+    }
+    await adm.save();
+    await bot.sendMessage(chatId, `✅ <code>${st.adminId}</code> → <b>${adm.credits}</b> credits`, {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: '👤 Review Admin', callback_data: `admview:${st.adminId}` }, { text: '⬅️ Admins', callback_data: 'menu_admins' }]] }
+    });
+    return;
+  }
 
   // Custom device limit
   let reqId = null;
@@ -1585,11 +1847,10 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
   if (durPending) {
     pendingCustomDuration.delete(chatId);
     const parsed = parseDuration(text);
-    if (!parsed) return bot.sendMessage(chatId, 'Invalid duration. Example: 12h, 7d, 30');
+    if (!parsed) return bot.sendMessage(chatId, 'Invalid duration.');
     const durationLabel = formatDurationLabel(parsed);
     const durationMs = parsed.ms;
     const panel = durPending.panel;
-    const isOwner = (chatId === MAIN_OWNER_ID);
 
     if (!isOwner) {
       const adminData = await AdminModel.findOne({ userId: chatId });
@@ -1611,7 +1872,6 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
   }
 });
 
-// Custom duration with unit
 bot.onText(/^(\d+(?:\.\d+)?\s*[smhdw])$/, async (msg, match) => {
   const chatId = msg.from.id;
   const text = match[1].trim();
@@ -1646,7 +1906,7 @@ bot.onText(/^(\d+(?:\.\d+)?\s*[smhdw])$/, async (msg, match) => {
 });
 
 // ============================================================
-// KEY GENERATION CORE (COPY-FRIENDLY OUTPUT)
+// KEY GENERATION CORE
 // ============================================================
 async function issueSingleKeyWithCredits({ clickerId, replyChatId, durationMs, durationLabel, panel, customKey, requestedDeviceLimit, query }) {
   const isOwner = (clickerId === MAIN_OWNER_ID);
@@ -1665,6 +1925,7 @@ async function issueSingleKeyWithCredits({ clickerId, replyChatId, durationMs, d
       return bot.sendMessage(replyChatId, `You don't have access to generate ${normalizedPanel} keys.\nContact owner.`);
     }
     adminData.credits -= reqCredits;
+    adminData.lastActiveAt = serverNow();
     await adminData.save();
   }
   try {
@@ -1752,7 +2013,7 @@ async function runBulkGeneration(query, pending, selectedPanel, deviceLimit) {
 }
 
 // ============================================================
-// OFFSETS PAUSE COMMAND
+// OFFSETS PAUSE
 // ============================================================
 bot.onText(/\/offsets(?: (.+))?/, async (msg, match) => {
   const chatId = msg.from.id;
@@ -1768,7 +2029,7 @@ bot.onText(/\/offsets(?: (.+))?/, async (msg, match) => {
     const p = await isOffsetsPaused();
     bot.sendMessage(chatId, `Offsets: ${p ? 'PAUSED' : 'ACTIVE'}`);
   } else {
-    bot.sendMessage(chatId, "Usage:\n/offsets pause\n/offsets unpause\n/offsets status\n\nYa /menu -> Offsets Control use karo.");
+    bot.sendMessage(chatId, "Usage:\n/offsets pause\n/offsets unpause\n/offsets status");
   }
 });
 
@@ -1882,7 +2143,7 @@ bot.onText(/\/factoryreset (\S+)$/, (msg, match) => {
 });
 
 // ============================================================
-// PANEL ACCESS COMMANDS
+// LEGACY PANEL COMMANDS
 // ============================================================
 bot.onText(/\/setpanels (\d+)\s+(.+)/, async (msg, match) => {
   const chatId = msg.from.id;
@@ -2011,7 +2272,7 @@ bot.onText(/\/addadmin(?: (.+))?/, async (msg, match) => {
   if (!newAdminId || isNaN(newAdminId)) return bot.sendMessage(chatId, "Usage: /addadmin 123 500");
   try {
     await AdminModel.create({ userId: newAdminId, credits, panels: ['DEFAULT'] });
-    bot.sendMessage(chatId, `Added ${newAdminId} with ${credits} credits! Panels: DEFAULT\nUse /setpanels to grant more.`);
+    bot.sendMessage(chatId, `Added ${newAdminId} with ${credits} credits! Panels: DEFAULT\nUse /menu → Admin Monitor to set panels.`);
   } catch (e) { bot.sendMessage(chatId, "Already admin or DB error."); }
 });
 
