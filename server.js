@@ -42,8 +42,27 @@ const OFFSETS_HMAC_SECRET = requireEnv('OFFSETS_HMAC_SECRET', 32);
 const ED25519_PRIVATE_KEY = requireEnv('ED25519_PRIVATE_KEY', 100);
 const ED25519_PUBLIC_KEY  = requireEnv('ED25519_PUBLIC_KEY', 100);
 
-const edPrivKey = crypto.createPrivateKey(ED25519_PRIVATE_KEY.replace(/\\n/g, '\n'));
-const edPubKey  = crypto.createPublicKey(ED25519_PUBLIC_KEY.replace(/\\n/g, '\n'));
+function normalizePem(pem) {
+  if (!pem) return pem;
+  let s = pem.trim();
+  if (s.startsWith('"') && s.endsWith('"')) s = s.slice(1, -1);
+  s = s.replace(/\\n/g, '\n');
+  return s;
+}
+
+console.log('PRIV_LEN:', ED25519_PRIVATE_KEY.length, 'PUB_LEN:', ED25519_PUBLIC_KEY.length);
+console.log('PRIV_START:', JSON.stringify(ED25519_PRIVATE_KEY.slice(0, 50)));
+console.log('PUB_START:', JSON.stringify(ED25519_PUBLIC_KEY.slice(0, 50)));
+
+let edPrivKey, edPubKey;
+try {
+  edPrivKey = crypto.createPrivateKey(normalizePem(ED25519_PRIVATE_KEY));
+  edPubKey  = crypto.createPublicKey(normalizePem(ED25519_PUBLIC_KEY));
+  console.log('✅ Ed25519 keys loaded OK');
+} catch (e) {
+  console.error('❌ ED25519_KEY_PARSE_ERROR:', e.message);
+  throw e;
+}
 
 let MIN_CLIENT_VERSION = process.env.MIN_CLIENT_VERSION || '1.0.1';
 const UPDATE_URL = process.env.UPDATE_URL || '';
