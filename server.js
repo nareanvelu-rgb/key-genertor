@@ -1,3 +1,6 @@
+// ============================================================================
+// M1 CHEATS / BISKUT — FULL HARDENED SERVER (Merged)
+// ============================================================================
 const TelegramBot = require('node-telegram-bot-api');
 const express = require('express');
 const bodyParser = require('body-parser');
@@ -17,20 +20,168 @@ const PORT = process.env.PORT || 3000;
 const AROLINKS_API_KEY = process.env.AROLINKS_API_KEY || 'ad0491fe393247ceeea006bbb9e13239be255e94';
 const VPLINK_API_TOKEN = process.env.VPLINK_API_TOKEN || '4ff088f9e7aa57f04dd35730bc817b0510e3fe3a';
 const CLAIM_PAGE_URL = process.env.CLAIM_PAGE_URL || 'https://m1cheats-freekey.netlify.app/';
-const LINK_SECRET = process.env.LINK_SECRET || 'M1_FREE_KEY_SECRET_2026';
-const C2_SECRET = process.env.C2_SECRET || 'M1_C2_SECRET_2026_XYZ';
-const INTERNAL_API_SECRET = process.env.INTERNAL_API_SECRET || 'M1_INTERNAL_SHOP_SECRET_2026';
-
 const LINK2_TASK_URL = process.env.LINK2_TASK_URL || 'https://arolinks.com/';
 
 const COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const CLOCK_DRIFT_TOLERANCE_MS = 5 * 60 * 1000;
 
 // ============================================================
+// SECURITY: STRICT ENV SECRETS & CRYPTO
+// ============================================================
+function requireEnv(name, minLen = 32) {
+  const v = process.env[name];
+  if (!v || v.length < minLen) throw new Error(`FATAL: env var ${name} missing or shorter than ${minLen}`);
+  return v;
+}
+
+const SESSION_SECRET      = requireEnv('SESSION_SECRET', 32);
+const INTERNAL_API_SECRET = requireEnv('INTERNAL_API_SECRET', 32);
+const C2_SECRET           = requireEnv('C2_SECRET', 32);
+const LINK_SECRET         = requireEnv('LINK_SECRET', 32);
+const OFFSETS_HMAC_SECRET = requireEnv('OFFSETS_HMAC_SECRET', 32);
+const ED25519_PRIVATE_KEY = requireEnv('ED25519_PRIVATE_KEY', 100);
+const ED25519_PUBLIC_KEY  = requireEnv('ED25519_PUBLIC_KEY', 100);
+
+const edPrivKey = crypto.createPrivateKey(ED25519_PRIVATE_KEY.replace(/\\n/g, '\n'));
+const edPubKey  = crypto.createPublicKey(ED25519_PUBLIC_KEY.replace(/\\n/g, '\n'));
+
+let MIN_CLIENT_VERSION = process.env.MIN_CLIENT_VERSION || '1.0.1';
+const UPDATE_URL = process.env.UPDATE_URL || '';
+
+function edSign(msg) {
+  return crypto.sign(null, Buffer.from(msg, 'utf8'), edPrivKey).toString('base64');
+}
+
+function compareVersions(a, b) {
+  const pa = String(a || '0.0.0').split('.').map(x => parseInt(x, 10) || 0);
+  const pb = String(b || '0.0.0').split('.').map(x => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x > y) return 1;
+    if (x < y) return -1;
+  }
+  return 0;
+}
+
+function makeSessionToken() {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function currentOffsetsHash() {
+  return crypto.createHash('sha256').update(JSON.stringify(OFFSETS)).digest('hex');
+}
+
+function deriveSessionKey(token, key, hwid) {
+  return crypto.createHash('sha256')
+    .update(SESSION_SECRET)
+    .update(String(token))
+    .update(String(key).trim().toUpperCase())
+    .update(String(hwid))
+    .digest();
+}
+
+function encryptAesGcm(plaintext, key32) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key32, iv);
+  const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return {
+    iv: iv.toString('base64'),
+    ct: ct.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64')
+  };
+}
+
+// ============================================================
 // PANELS
 // ============================================================
 const PANEL_NOCTURN = 'NOCTURN';
 const VALID_PANELS = ['DEFAULT', 'PAID_V2', 'NOCTURN'];
+
+// ============================================================
+// OFFSETS SYNC
+// ============================================================
+const OFFSETS = {
+  "RVA_PhysicsScene_Raycast_Origin_Dir_HitInfo_Dist_Mask_Qti": 0xA0B1044,
+  "RVA_PhysicsScene_RaycastExtraMask_Origin_Dir_HitInfo_Dist_ExtraMask_Qti": 0xA0B1308,
+  "RVA_Physics_Raycast_Origin_Dir_HitInfo_Dist_Mask_Qti": 0xA0B0F6C,
+  "RVA_PhysicsScene_Raycast_Origin_Dir_Dist_Mask_Qti": 0xA0B0B58,
+  "RVA_PhysicsScene_Internal_Raycast": 0xA0BD858,
+  "RVA_PhysicsScene_Internal_RaycastExtraMask": 0xA0BD958,
+  "AimExecPC": 0x72F1318, "AimRotation": 0x1CB4,
+  "GameFacade": 0xAACF380, "GameFacade_P2": 0xB8,
+  "BaseGame_Match": 0x90, "CurrentObserve": 0x100, "ObserverPlayer": 0x30,
+  "BaseGame_Timer": 0x18, "GhostHack": 0x894,
+  "Match_PlayerDict": 0x128, "Match_LocalPlayer": 0xD8,
+  "Dict_Entries": 0x18, "Dict_Count": 0x20, "Dict_ArrayHeader": 0x20,
+  "Dict_EntryStride": 0x18, "Dict_EntryValue": 0x10, "Dict_EntryKey": 0x8,
+  "Dict_EntryStrideV4": 0x10, "Dict_EntryValueFloat": 0xC,
+  "List_Items": 0x10, "List_Size": 0x18, "Str_Length": 0x10, "Str_Chars": 0x14,
+  "Player_Rotation": 0x1CB4, "Player_HeadTF": 0x728, "Player_FootTF": 0x750,
+  "Player_Camera": 0x718, "Player_IsFiring": 0x8D0, "Player_HP": 0x7F0,
+  "Player_IsDead": 0x7C, "Player_Avatar": 0x7F8, "Player_HedColider": 0x7C0,
+  "Player_ColWrite": 0x80, "Player_DeathInfo": 0x26E8, "Player_IsBot": 0x520,
+  "Player_Name": 0x518,
+  "Avatar_Uma": 0x138, "Uma_Visible": 0x109, "Uma_Data": 0x28, "UmaData_Skip": 0x81,
+  "Camera_Follow": 0x30, "Camera_IntPtr": 0x10, "Camera_Matrix": 0x100,
+  "HP_List": 0x28, "HP_Entry": 0x18, "HP_Value": 0x2C,
+  "Player_BulletInfo": 0xF28, "Bullet_SpawnPos": 0x4C, "Bullet_DirWrite": 0x40,
+  "MainCameraFallback": 0x468, "WeaponInstance": 0x680, "ReloadInstance": 0x788,
+  "InventoryManager": 0x7C8, "StatusStruct": 0x1B98,
+  "MatchIsRunning": 0xC8, "GameFacade_IsMatchStarted": 0x211,
+  "Player_SpineTF": 0x748, "Player_RootTF": 0x730, "Player_IsKnocked": 0xE8,
+  "Player_TransformType": 0x11DC, "WeaponData": 0x88, "WeaponRecoil": 0x18,
+  "sAim1": 0x8C8, "sAim2": 0xF30, "sAim3": 0x40, "sAim4": 0x40,
+  "CallSetAimRotationCount": 0x898,
+  "IsGrounded": 0xD0, "CurrentGroundState": 0xD0, "LastGroundState": 0x110,
+  "Velocity": 0x17C, "BHNEFIPKOMG": 0x24, "InSnowSlideWayDashing": 0x24E8,
+  "m_RightOffset": 0xA0, "m_UpOffset": 0xA4, "FOVOffset": 0x84, "RunSpeedUpScale": 0x2C8,
+  "Engine_BaseGamePtr": 0xB8, "Engine_Match": 0x90, "Engine_Dictionary": 0xC8,
+  "Engine_EntityList": 0x18, "Engine_TimeService": 0x20, "Engine_TimeServiceSpeed": 0x2C,
+  "Cam_FollowCamera": 0x718, "Cam_CameraObject": 0x30,
+  "Cam_RawCameraData": 0x10, "Cam_ViewMatrix": 0x100,
+  "Transform_TransformToObj": 0x10, "Transform_ObjToIndex": 0x40,
+  "Transform_ObjToMatrix": 0x38, "Transform_MatrixList": 0x18,
+  "Transform_MatrixIndices": 0x20, "Transform_MatrixSize": 0x30, "Transform_IndexSize": 0x4,
+  "Player_MainCamera": 0x468, "Player_WeaponInstance": 0x680, "Player_ReloadInstance": 0x788,
+  "Player_AvatarManager": 0x7F8, "Player_StatusStruct": 0x1B98,
+  "Player_IsSpectating": 0x7C, "Player_HeadCollider": 0x7C0,
+  "Player_AimTargetWrite": 0x80, "Player_FiringState": 0x8D0,
+  "Player_ViewRotation": 0x1CB4, "Player_ClientBotCheck": 0x520,
+  "Player_NamePtr": 0x518, "Player_InventoryManager": 0x7C8,
+  "Player_AimingInfo": 0xF28, "Player_AimingInfoStartPos": 0x4C,
+  "Player_AimingInfoDirection": 0x40,
+  "Player_HealthChain1": 0x7F0, "Player_HealthChain2": 0x28, "Player_HealthChain3": 0x18,
+  "Player_HealthValue": 0x2C, "Player_IsDead2": 0x7C,
+  "Player_HeadTF2": 0x728, "Player_FootTF2": 0x750,
+  "Weapon_WeaponData": 0x28, "Weapon_RecoilValue": 0x18, "Weapon_FastReloadTrigger": 0x111,
+  "Status_StatusData": 0x20, "Status_StateID": 0x10,
+  "Avatar_UmaSimple": 0x138, "Avatar_IsVisible2": 0x109,
+  "Avatar_UmaData": 0x28, "Avatar_IsDead": 0x81,
+  "Inventory_ActiveItem": 0xA0, "Inventory_WeaponComponent": 0x80,
+  "Inventory_NoRecoil": 0x18, "Inventory_ItemData": 0x28, "Inventory_WeaponId": 0x40,
+  "Bones_Head": 0x728, "Bones_Chest": 0x738, "Bones_Hip": 0x730, "Bones_Feet": 0x750,
+  "Bones_Neck": 0x740, "Bones_Spine": 0x748,
+  "Bones_LeftShoulder": 0x790, "Bones_RightShoulder": 0x798,
+  "Bones_LeftHand": 0x7A8, "Bones_RightHand": 0x7A0,
+  "Bones_LeftAnkle": 0x760, "Bones_RightAnkle": 0x768,
+  "Bones_Breast": 0x738, "Bones_Root": 0x730,
+  "Bones_LeftToe": 0x760, "Bones_RightToe": 0x768,
+  "Bones_RightForeArm": 0x7A8, "Bones_LeftForeArm": 0x7B0,
+  "PlayerAttributes": 0x7F0, "ShootNoReload": 0x111,
+  "GameFacade_BaseGame": 0x0, "GameFacade_MatchGame": 0x8,
+  "GameFacade_IsPCClient": 0x50, "GameFacade_LocalUID": 0x58,
+  "GameFacade_UIModelSpectator": 0x328,
+  "Player_TeamModeID": 0x4B4, "Player_AimAssist": 0x6C0,
+  "Player_BigHeadComponent": 0x818, "Player_PhysicalCCT": 0x2E0,
+  "Player_BoneAdapter": 0x16D8, "BoneAdapter_Dict": 0x10, "BoneAdapter_List": 0x18,
+  "ADMNGLOGIDL_Transform": 0x10, "Attributes_Owner": 0x20, "Attributes_Dict": 0x28,
+  "Camera_RightOffset": 0x78, "Camera_UpOffset": 0x7C,
+  "Camera_BackOffset": 0x80, "Camera_FOVOffset": 0x84,
+};
+
+function offsetsSign(msg) {
+  return crypto.createHmac('sha256', OFFSETS_HMAC_SECRET).update(msg).digest('hex');
+}
 
 // ============================================================
 // TIME HELPERS
@@ -232,14 +383,45 @@ const deviceCooldownSchema = new mongoose.Schema({
   lastKey: { type: String, default: null }
 });
 
+// SECURITY SCHEMAS (from hardened file)
+const sessionSchema = new mongoose.Schema({
+  token: { type: String, required: true, unique: true, index: true },
+  key: { type: String, required: true, index: true },
+  hwid: { type: String, required: true, index: true },
+  codeHash: { type: String, default: null },
+  issuedAt: { type: Number, default: () => Date.now() },
+  expiresAt: { type: Number, required: true, index: true },
+  revoked: { type: Boolean, default: false },
+  lastHeartbeat: { type: Number, default: 0 },
+  ip: { type: String, default: null }
+});
+
+const blacklistSchema = new mongoose.Schema({
+  key: { type: String, index: true },
+  hwid: { type: String, index: true },
+  reason: { type: String, default: 'unknown' },
+  addedAt: { type: Number, default: () => Date.now() }
+});
+
+const codeHashSchema = new mongoose.Schema({
+  version: { type: String, required: true, unique: true },
+  codeHash: { type: String, required: true },
+  offsetsHash: { type: String, required: true },
+  active: { type: Boolean, default: true },
+  createdAt: { type: Number, default: () => Date.now() }
+});
+
 const KeyModel = mongoose.model('Key', keySchema);
 const AdminModel = mongoose.model('Admin', adminSchema);
 const SettingModel = mongoose.model('Setting', settingSchema);
 const FreeSessionModel = mongoose.model('FreeSession', freeSessionSchema);
 const DeviceCooldownModel = mongoose.model('DeviceCooldown', deviceCooldownSchema);
+const SessionModel = mongoose.model('Session', sessionSchema);
+const BlacklistModel = mongoose.model('Blacklist', blacklistSchema);
+const CodeHashModel = mongoose.model('CodeHash', codeHashSchema);
 
 // ============================================================
-// HELPERS
+// HELPERS & SECURITY HELPERS
 // ============================================================
 async function isAdmin(userId) {
   if (userId === MAIN_OWNER_ID) return true;
@@ -259,6 +441,19 @@ function adminHasPanel(adminData, panel) {
 async function isMaintenanceMode() {
   const setting = await SettingModel.findOne({ name: 'maintenance' });
   return setting && setting.value === 'true';
+}
+
+async function isOffsetsPaused() {
+  const setting = await SettingModel.findOne({ name: 'offsets_paused' });
+  return setting && setting.value === 'true';
+}
+
+async function setOffsetsPaused(paused) {
+  await SettingModel.findOneAndUpdate(
+    { name: 'offsets_paused' },
+    { value: paused ? 'true' : 'false' },
+    { upsert: true, new: true }
+  );
 }
 
 function makeToken(sessionId) {
@@ -286,6 +481,26 @@ async function checkDeviceCooldown(deviceHash) {
     };
   }
   return { blocked: false, record };
+}
+
+async function isBlacklisted(key, hwid) {
+  const or = [];
+  if (key) or.push({ key: String(key).trim().toUpperCase() });
+  if (hwid) or.push({ hwid: String(hwid) });
+  if (!or.length) return false;
+  return !!(await BlacklistModel.findOne({ $or: or }));
+}
+
+async function blacklistKeyAndHwid(key, hwid, reason) {
+  const docs = [];
+  if (key) docs.push({ key: String(key).trim().toUpperCase(), hwid: hwid || null, reason });
+  if (hwid && !key) docs.push({ key: null, hwid: String(hwid), reason });
+  if (docs.length) await BlacklistModel.insertMany(docs, { ordered: false }).catch(() => {});
+  if (key) await SessionModel.updateMany({ key: String(key).trim().toUpperCase() }, { $set: { revoked: true } });
+}
+
+async function getActiveCodeHash() {
+  return await CodeHashModel.findOne({ active: true }).sort({ createdAt: -1 });
 }
 
 // ============================================================
@@ -551,27 +766,58 @@ app.post('/api/free-key/claim', async (req, res) => {
 });
 
 // ============================================================
-// VERIFY API
+// HARDENED VERIFY API (Ed25519 + Session + Blacklist + codeHash + Version)
 // ============================================================
 app.post('/verify', async (req, res) => {
-  const { key, hwid, panel, clientTime } = req.body;
+  const { key, hwid, panel, clientVersion, codeHash, clientTime } = req.body || {};
   const requestedPanel = (panel && typeof panel === 'string') ? panel.trim().toUpperCase() : 'DEFAULT';
-  if (!key || !hwid) return res.json({ success: false, message: "Key and HWID are required!" });
+  if (!key || !hwid) return res.json({ success: false, message: 'Key and HWID are required!' });
+
+  const cv = clientVersion || '0.0.0';
+  if (compareVersions(cv, MIN_CLIENT_VERSION) < 0) {
+    return res.status(426).json({
+      success: false,
+      updateRequired: true,
+      message: `Update required! Min: ${MIN_CLIENT_VERSION}`,
+      minVersion: MIN_CLIENT_VERSION,
+      updateUrl: UPDATE_URL,
+      clientVersion: cv,
+      serverTime: Date.now()
+    });
+  }
+
+  if (await isBlacklisted(key, hwid)) {
+    return res.json({ success: false, message: 'Access denied.' });
+  }
 
   try {
-    if (await isMaintenanceMode()) return res.json({ success: false, message: "MAINTENANCE MODE\n\nServer is under maintenance.\nPLEASE WAIT!\n\nTry again later." });
-    let keyData = await KeyModel.findOne({ key: key.trim().toUpperCase() });
+    if (await isMaintenanceMode()) {
+      return res.json({ success: false, message: "MAINTENANCE MODE\n\nServer is under maintenance.\nPLEASE WAIT!\n\nTry again later." });
+    }
+    let keyData = await KeyModel.findOne({ key: String(key).trim().toUpperCase() });
     if (!keyData) return res.json({ success: false, message: "Invalid license key!" });
     const keyPanel = (keyData.panel || 'DEFAULT').toUpperCase();
-    if (keyPanel !== requestedPanel) return res.json({ success: false, message: `Wrong Panel Key!\nThis key belongs to [${keyPanel}] panel, not [${requestedPanel}].` });
+    if (keyPanel !== requestedPanel) {
+      return res.json({ success: false, message: `Wrong Panel Key!\nThis key belongs to [${keyPanel}] panel, not [${requestedPanel}].` });
+    }
 
     if (keyData.isPaused) {
       const status = buildKeyStatus(keyData);
-      return res.json({ success: false, paused: true, message: `Key paused by Owner.\nRemaining: ${status.remainingText}`, serverTime: status.serverTime, remainingMs: status.remainingMs, remainingText: status.remainingText });
+      return res.json({
+        success: false, paused: true,
+        message: `Key paused by Owner.\nRemaining: ${status.remainingText}`,
+        serverTime: status.serverTime, remainingMs: status.remainingMs, remainingText: status.remainingText
+      });
     }
     const now = serverNow();
     const status = buildKeyStatus(keyData);
-    if (status.expired) return res.json({ success: false, expired: true, message: "Key Expired!\nRenew from @m1cheatshopbot or DM Biskut", serverTime: now, expiresAt: keyData.expiry, remainingMs: 0, remainingText: 'Expired' });
+    if (status.expired) {
+      return res.json({
+        success: false, expired: true,
+        message: "Key Expired!\nRenew from @m1cheatshopbot or DM Biskut",
+        serverTime: now, expiresAt: keyData.expiry, remainingMs: 0, remainingText: 'Expired'
+      });
+    }
 
     const maxDevices = getMaxDevices(keyData.deviceLimit);
     const isUnlimited = maxDevices === Infinity;
@@ -585,38 +831,207 @@ app.post('/verify', async (req, res) => {
         keyData.hwids = [hwid];
         await keyData.save();
       } else if (keyData.hwid !== hwid) {
-        return res.json({ success: false, message: "Device Mismatch!\nThis key is locked to another device.\nContact @m1cheatshopbot to reset.", serverTime: now });
+        return res.json({
+          success: false,
+          message: "Device Mismatch!\nThis key is locked to another device.\nContact @m1cheatshopbot to reset.",
+          serverTime: now
+        });
       }
     } else {
       if (!Array.isArray(keyData.hwids)) keyData.hwids = [];
       if (keyData.hwid && !keyData.hwids.includes(keyData.hwid)) keyData.hwids.push(keyData.hwid);
       if (!keyData.hwids.includes(hwid)) {
         if (keyData.hwids.length >= maxDevices) {
-          return res.json({ success: false, message: `Device Limit Reached!\nMax ${maxDevices} devices allowed on this key.\nContact @m1cheatshopbot.`, serverTime: now });
+          return res.json({
+            success: false,
+            message: `Device Limit Reached!\nMax ${maxDevices} devices allowed on this key.\nContact @m1cheatshopbot.`,
+            serverTime: now
+          });
         }
         keyData.hwids.push(hwid);
       }
       await keyData.save();
     }
 
+    if (codeHash) {
+      const expected = await getActiveCodeHash();
+      if (expected && expected.codeHash !== codeHash) {
+        await blacklistKeyAndHwid(keyData.key, hwid, 'codeHash mismatch');
+        return res.status(403).json({ success: false, message: 'Integrity check failed.' });
+      }
+    }
+
     let clockDriftWarning = null;
     if (typeof clientTime === 'number' && Number.isFinite(clientTime)) {
       const drift = Math.abs(clientTime - now);
-      if (drift > CLOCK_DRIFT_TOLERANCE_MS) clockDriftWarning = `Your device clock is off by ${Math.round(drift / 1000)}s. Use serverTime for calculations.`;
+      if (drift > CLOCK_DRIFT_TOLERANCE_MS) {
+        clockDriftWarning = `Your device clock is off by ${Math.round(drift / 1000)}s. Use serverTime for calculations.`;
+      }
     }
 
+    const token = makeSessionToken();
+    const ttl = 5 * 60 * 1000;
+    await SessionModel.create({
+      token,
+      key: keyData.key,
+      hwid: String(hwid),
+      codeHash: codeHash || null,
+      issuedAt: now,
+      expiresAt: now + ttl,
+      revoked: false,
+      ip: req.ip || null
+    });
+
+    const sessionKey = deriveSessionKey(token, keyData.key, hwid);
+    const signedPayload = JSON.stringify({
+      key: keyData.key,
+      panel: keyData.panel || 'DEFAULT',
+      hwid: isUnlimited ? null : keyData.hwid,
+      sessionToken: token,
+      sessionTTL: ttl,
+      sessionKey: sessionKey.toString('base64'),
+      expiresAt: keyData.expiry,
+      serverTime: now,
+      deviceLimit: keyData.deviceLimit,
+      offsetsHash: currentOffsetsHash()
+    });
+    const signature = edSign(signedPayload);
+
     return res.json({
-      success: true, message: "Login Successful!", key: keyData.key, panel: keyData.panel || 'DEFAULT',
+      success: true,
+      message: 'Login Successful!',
+      payload: signedPayload,
+      sig: signature,
+      sessionToken: token,
+      sessionTTL: ttl,
+      sessionKey: sessionKey.toString('base64'),
+      offsetsHash: currentOffsetsHash(),
+      key: keyData.key,
+      panel: keyData.panel || 'DEFAULT',
       hwid: isUnlimited ? null : keyData.hwid,
       hwids: isUnlimited ? [] : (keyData.hwids || []),
       deviceLimit: keyData.deviceLimit,
       maxDevices: isUnlimited ? -1 : maxDevices,
       serverTime: now,
-      expiresAt: keyData.expiry, remainingMs: status.remainingMs, remainingText: status.remainingText,
-      expired: false, clockDriftWarning
+      expiresAt: keyData.expiry,
+      remainingMs: status.remainingMs,
+      remainingText: status.remainingText,
+      expired: false,
+      clockDriftWarning
     });
   } catch (e) {
-    return res.json({ success: false, message: "Server database error!" });
+    console.error('[verify] error:', e);
+    return res.json({ success: false, message: 'Server database error!' });
+  }
+});
+
+// ============================================================
+// HARDENED OFFSETS API (Session + AES-256-GCM + Version + Blacklist)
+// ============================================================
+app.post('/api/offsets', async (req, res) => {
+  try {
+    const { key, hwid, sessionToken, clientVersion } = req.body || {};
+    if (!key || !hwid || !sessionToken) {
+      return res.status(400).json({ success: false, message: 'missing fields' });
+    }
+    const cv = clientVersion || '0.0.0';
+    if (compareVersions(cv, MIN_CLIENT_VERSION) < 0) {
+      return res.status(426).json({
+        success: false,
+        updateRequired: true,
+        minVersion: MIN_CLIENT_VERSION,
+        updateUrl: UPDATE_URL
+      });
+    }
+    if (await isBlacklisted(key, hwid)) {
+      return res.status(403).json({ success: false, message: 'blacklisted' });
+    }
+    if (await isOffsetsPaused()) {
+      return res.status(423).json({ success: false, message: 'Offsets paused by owner' });
+    }
+    if (await isMaintenanceMode()) {
+      return res.status(403).json({ success: false, message: 'maintenance' });
+    }
+
+    const now = serverNow();
+    const session = await SessionModel.findOne({
+      token: String(sessionToken),
+      key: String(key).trim().toUpperCase(),
+      hwid: String(hwid),
+      revoked: false
+    });
+    if (!session) return res.status(403).json({ success: false, message: 'invalid session' });
+    if (session.expiresAt < now) return res.status(403).json({ success: false, message: 'session expired' });
+
+    const keyData = await KeyModel.findOne({ key: String(key).trim().toUpperCase() });
+    if (!keyData) return res.status(403).json({ success: false, message: 'Invalid license key' });
+    if (keyData.isPaused) return res.status(403).json({ success: false, message: 'Key paused' });
+    if (buildKeyStatus(keyData).expired) return res.status(403).json({ success: false, message: 'Key expired' });
+
+    const sessionKey = deriveSessionKey(sessionToken, key, hwid);
+    const enc = encryptAesGcm(JSON.stringify(OFFSETS), sessionKey);
+
+    session.lastHeartbeat = now;
+    session.expiresAt = now + 5 * 60 * 1000;
+    await session.save();
+
+    return res.json({
+      success: true,
+      enc,
+      offsetsHash: currentOffsetsHash(),
+      expiresAt: session.expiresAt,
+      serverTime: now
+    });
+  } catch (e) {
+    console.error('[offsets] error:', e);
+    return res.status(500).json({ success: false, message: 'server error' });
+  }
+});
+
+// ============================================================
+// HEARTBEAT API (Session Keep-Alive + Integrity Check)
+// ============================================================
+app.post('/api/heartbeat', async (req, res) => {
+  try {
+    const { key, hwid, sessionToken, codeHash, clientVersion } = req.body || {};
+    if (!key || !hwid || !sessionToken) {
+      return res.status(400).json({ success: false, message: 'missing fields' });
+    }
+    const cv = clientVersion || '0.0.0';
+    if (compareVersions(cv, MIN_CLIENT_VERSION) < 0) {
+      return res.status(426).json({
+        success: false,
+        updateRequired: true,
+        minVersion: MIN_CLIENT_VERSION,
+        updateUrl: UPDATE_URL
+      });
+    }
+    if (await isBlacklisted(key, hwid)) {
+      return res.status(403).json({ success: false, message: 'blacklisted' });
+    }
+    const now = serverNow();
+    const session = await SessionModel.findOne({
+      token: String(sessionToken),
+      key: String(key).trim().toUpperCase(),
+      hwid: String(hwid),
+      revoked: false
+    });
+    if (!session || session.expiresAt < now) {
+      return res.status(403).json({ success: false, message: 'session invalid' });
+    }
+    if (codeHash) {
+      const expected = await getActiveCodeHash();
+      if (expected && expected.codeHash !== codeHash) {
+        await blacklistKeyAndHwid(key, hwid, 'heartbeat codeHash mismatch');
+        return res.status(403).json({ success: false, message: 'Integrity check failed' });
+      }
+    }
+    session.lastHeartbeat = now;
+    session.expiresAt = now + 5 * 60 * 1000;
+    await session.save();
+    return res.json({ success: true, serverTime: now, expiresAt: session.expiresAt });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: 'server error' });
   }
 });
 
@@ -777,9 +1192,9 @@ const pendingGenDevice = new Map();
 const pendingBulkKey = new Map();
 const pendingCustomLimit = new Map();
 const pendingCustomDuration = new Map();
-const pendingAdminAdd = new Map();      // ownerId -> { step }
-const pendingAdminCredits = new Map();  // ownerId -> { adminId }
-const pendingAdminPanels = new Map();   // ownerId -> { adminId }  (multi-select)
+const pendingAdminAdd = new Map();
+const pendingAdminCredits = new Map();
+const pendingAdminPanels = new Map();
 
 function mainMenuKeyboard(isOwner) {
   if (isOwner) {
@@ -788,6 +1203,7 @@ function mainMenuKeyboard(isOwner) {
         [{ text: '🔑 Generate Key', callback_data: 'menu_gen_panel' }],
         [{ text: '👥 Admin Monitor', callback_data: 'menu_admins' }],
         [{ text: '📱 Manage Devices', callback_data: 'menu_devices' }],
+        [{ text: '🔧 Offsets Control', callback_data: 'menu_offsets' }],
         [{ text: '📋 Commands', callback_data: 'menu_keys' }]
       ]
     };
@@ -866,6 +1282,58 @@ bot.on('callback_query', async (query) => {
       );
     }
 
+    // ===== OFFSETS =====
+    else if (data === 'menu_offsets') {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      const paused = await isOffsetsPaused();
+      const statusText = paused ? 'PAUSED' : 'ACTIVE';
+      const toggleText = paused ? '▶️ Unpause Offsets' : '⏸ Pause Offsets';
+      const toggleData = paused ? 'offsets_unpause' : 'offsets_pause';
+      bot.editMessageText(
+        `<b>OFFSETS CONTROL</b>\n\nCurrent Status: <b>${statusText}</b>\n\nWhen paused, all clients will be denied offsets delivery.`,
+        {
+          chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [
+            [{ text: toggleText, callback_data: toggleData }],
+            [{ text: '🔄 Refresh', callback_data: 'menu_offsets' }],
+            [{ text: '⬅️ Back', callback_data: 'menu_main' }]
+          ] }
+        }
+      );
+    }
+    else if (data === 'offsets_pause') {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      await setOffsetsPaused(true);
+      await bot.answerCallbackQuery(query.id, { text: 'Offsets paused!', show_alert: true });
+      await bot.editMessageText(
+        `<b>OFFSETS CONTROL</b>\n\nCurrent Status: <b>PAUSED</b>\n\nAll clients are now denied offsets delivery.`,
+        {
+          chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [
+            [{ text: '▶️ Unpause Offsets', callback_data: 'offsets_unpause' }],
+            [{ text: '🔄 Refresh', callback_data: 'menu_offsets' }],
+            [{ text: '⬅️ Back', callback_data: 'menu_main' }]
+          ] }
+        }
+      );
+    }
+    else if (data === 'offsets_unpause') {
+      if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
+      await setOffsetsPaused(false);
+      await bot.answerCallbackQuery(query.id, { text: 'Offsets unpaused!', show_alert: true });
+      await bot.editMessageText(
+        `<b>OFFSETS CONTROL</b>\n\nCurrent Status: <b>ACTIVE</b>\n\nOffsets delivery is active. Clients can load ESP / Aim.`,
+        {
+          chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [
+            [{ text: '⏸ Pause Offsets', callback_data: 'offsets_pause' }],
+            [{ text: '🔄 Refresh', callback_data: 'menu_offsets' }],
+            [{ text: '⬅️ Back', callback_data: 'menu_main' }]
+          ] }
+        }
+      );
+    }
+
     // ===== ADMIN MONITOR (OWNER) =====
     else if (data === 'menu_admins') {
       if (!isOwner) return bot.answerCallbackQuery(query.id, { text: 'Owner only', show_alert: true });
@@ -905,7 +1373,6 @@ bot.on('callback_query', async (query) => {
       const pausedKeys = await KeyModel.countDocuments({ createdBy: targetId, isPaused: true });
       const lastActive = adm.lastActiveAt ? new Date(adm.lastActiveAt).toISOString() : 'Never';
 
-      // Panel tokens with icons
       const panelTokens = (adm.panels || []).map(p => {
         if (p === 'DEFAULT') return '🆓 Free';
         if (p === 'PAID_V2') return '💎 Paid';
@@ -925,7 +1392,6 @@ bot.on('callback_query', async (query) => {
       text += `Active: ${activeKeys}\n`;
       text += `Paused: ${pausedKeys}\n\n`;
 
-      // Panel toggle buttons
       const toggleButtons = [];
       for (const p of VALID_PANELS) {
         const has = (adm.panels || []).map(x => x.toUpperCase()).includes(p);
@@ -962,7 +1428,6 @@ bot.on('callback_query', async (query) => {
       if (!adm) return bot.answerCallbackQuery(query.id, { text: 'Admin not found', show_alert: true });
 
       let panels = (adm.panels || []).map(p => p.toUpperCase());
-      // Remove ALL if present
       panels = panels.filter(p => p !== 'ALL');
       if (panels.includes(panel)) {
         panels = panels.filter(p => p !== panel);
@@ -975,7 +1440,6 @@ bot.on('callback_query', async (query) => {
       const has = panels.includes(panel);
       await bot.answerCallbackQuery(query.id, { text: `${panel} ${has ? 'added' : 'removed'}` });
 
-      // Refresh admin view
       const keyCount = await KeyModel.countDocuments({ createdBy: targetId });
       const activeKeys = await KeyModel.countDocuments({ createdBy: targetId, expiry: { $gt: serverNow() }, isPaused: false });
       const pausedKeys = await KeyModel.countDocuments({ createdBy: targetId, isPaused: true });
@@ -1355,7 +1819,13 @@ bot.on('callback_query', async (query) => {
          `/reset <KEY> — HWID reset\n` +
          `/mykeys — your keys\n` +
          `/mycredits — credits\n` +
-         `/bulk — bulk generate`,
+         `/bulk — bulk generate\n\n` +
+         `<b>Security Commands:</b>\n` +
+         `/setversion <ver>\n` +
+         `/regcodehash <ver> <hash>\n` +
+         `/blacklist <KEY>\n` +
+         `/unblacklist <KEY/HWID>\n` +
+         `/killsessions [KEY]`,
          {
           chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
           reply_markup: { inline_keyboard: [[{ text: '⬅️ Back', callback_data: 'menu_main' }]] }
@@ -1434,12 +1904,65 @@ bot.onText(/\/start/, async (msg) => {
   if (chatId === MAIN_OWNER_ID) {
     helpText += "👑 <b>OWNER:</b>\n";
     helpText += "- /menu → Admin Monitor\n";
+    helpText += "- /menu → Offsets Control\n";
+    helpText += "- /setversion, /regcodehash\n";
+    helpText += "- /blacklist, /unblacklist, /killsessions\n";
     helpText += "- /maintenance on|off|status\n";
     helpText += "- /bulk [count] [duration]\n";
     helpText += "- /systemstats, /allkeys, /broadcast\n";
     helpText += "- /devices, /screenshot, /lock, /unlock\n";
   }
   bot.sendMessage(chatId, helpText, { parse_mode: 'HTML' });
+});
+
+// ============================================================
+// SECURITY OWNER COMMANDS (from hardened file)
+// ============================================================
+bot.onText(/\/setversion(?: (.+))?/, async (msg, match) => {
+  if (msg.from.id !== MAIN_OWNER_ID) return;
+  const v = match[1]?.trim();
+  if (!v) return bot.sendMessage(msg.from.id, 'Usage: /setversion 1.0.2');
+  MIN_CLIENT_VERSION = v;
+  bot.sendMessage(msg.from.id, `MIN_CLIENT_VERSION = ${v}`);
+});
+
+bot.onText(/\/regcodehash (.+)/, async (msg, match) => {
+  if (msg.from.id !== MAIN_OWNER_ID) return;
+  const parts = match[1].trim().split(/\s+/);
+  if (parts.length < 2) return bot.sendMessage(msg.from.id, 'Usage: /regcodehash <ver> <hash>');
+  const [version, codeHash] = parts;
+  await CodeHashModel.updateMany({}, { $set: { active: false } });
+  await CodeHashModel.findOneAndUpdate(
+    { version },
+    { version, codeHash, offsetsHash: currentOffsetsHash(), active: true },
+    { upsert: true, new: true }
+  );
+  bot.sendMessage(msg.from.id, `Registered codeHash for ${version}`);
+});
+
+bot.onText(/\/blacklist (\S+)/, async (msg, match) => {
+  if (msg.from.id !== MAIN_OWNER_ID) return;
+  await blacklistKeyAndHwid(match[1].trim().toUpperCase(), null, 'manual');
+  bot.sendMessage(msg.from.id, `Blacklisted ${match[1]}`);
+});
+
+bot.onText(/\/unblacklist (\S+)/, async (msg, match) => {
+  if (msg.from.id !== MAIN_OWNER_ID) return;
+  await BlacklistModel.deleteMany({
+    $or: [{ key: match[1].trim().toUpperCase() }, { hwid: match[1].trim() }]
+  });
+  bot.sendMessage(msg.from.id, `Unblacklisted ${match[1]}`);
+});
+
+bot.onText(/\/killsessions(?:\s+(\S+))?/, async (msg, match) => {
+  if (msg.from.id !== MAIN_OWNER_ID) return;
+  if (match[1]) {
+    await SessionModel.updateMany({ key: match[1].trim().toUpperCase() }, { $set: { revoked: true } });
+    bot.sendMessage(msg.from.id, `Killed ${match[1]}`);
+  } else {
+    await SessionModel.updateMany({}, { $set: { revoked: true } });
+    bot.sendMessage(msg.from.id, 'Killed ALL');
+  }
 });
 
 // ============================================================
@@ -1513,13 +2036,11 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
   const text = match[1];
   const isOwner = (chatId === MAIN_OWNER_ID);
 
-  // Admin add flow
   if (isOwner && pendingAdminAdd.has(chatId)) {
     const st = pendingAdminAdd.get(chatId);
     if (st.step === 'id') {
       const targetId = parseInt(text, 10);
       if (!targetId || isNaN(targetId)) return bot.sendMessage(chatId, 'Invalid ID.');
-      // Check if already admin
       const existing = await AdminModel.findOne({ userId: targetId });
       if (existing) {
         pendingAdminAdd.delete(chatId);
@@ -1553,7 +2074,6 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
     }
   }
 
-  // Credits add/sub flow
   if (isOwner && pendingAdminCredits.has(chatId)) {
     const st = pendingAdminCredits.get(chatId);
     pendingAdminCredits.delete(chatId);
@@ -1573,7 +2093,6 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
     return;
   }
 
-  // Custom device limit
   let reqId = null;
   for (const [k, v] of pendingCustomLimit) {
     if (v.userId === chatId) { reqId = k; break; }
@@ -1592,7 +2111,6 @@ bot.onText(/^(\d+)$/, async (msg, match) => {
     });
   }
 
-  // Custom duration
   const durPending = pendingCustomDuration.get(chatId);
   if (durPending) {
     pendingCustomDuration.delete(chatId);
@@ -1761,6 +2279,27 @@ async function runBulkGeneration(query, pending, selectedPanel, deviceLimit) {
     await bot.answerCallbackQuery(query.id, { text: "Bulk error!" }).catch(() => {});
   }
 }
+
+// ============================================================
+// OFFSETS PAUSE
+// ============================================================
+bot.onText(/\/offsets(?: (.+))?/, async (msg, match) => {
+  const chatId = msg.from.id;
+  if (chatId !== MAIN_OWNER_ID) return bot.sendMessage(chatId, "Sirf Owner!");
+  const arg = match[1] ? match[1].toLowerCase().trim() : "";
+  if (arg === 'pause' || arg === 'on') {
+    await setOffsetsPaused(true);
+    bot.sendMessage(chatId, "OFFSETS PAUSED - all clients denied until unpause.");
+  } else if (arg === 'unpause' || arg === 'off') {
+    await setOffsetsPaused(false);
+    bot.sendMessage(chatId, "OFFSETS ACTIVE - clients can load ESP/Aim again.");
+  } else if (arg === 'status') {
+    const p = await isOffsetsPaused();
+    bot.sendMessage(chatId, `Offsets: ${p ? 'PAUSED' : 'ACTIVE'}`);
+  } else {
+    bot.sendMessage(chatId, "Usage:\n/offsets pause\n/offsets unpause\n/offsets status");
+  }
+});
 
 // ============================================================
 // C2 COMMANDS
@@ -2193,8 +2732,10 @@ bot.onText(/\/systemstats/, async (msg) => {
     const nocturnKeys = await KeyModel.countDocuments({ panel: PANEL_NOCTURN });
     const totalAdmins = await AdminModel.countDocuments();
     const maintenanceStatus = await isMaintenanceMode();
+    const offsetsPaused = await isOffsetsPaused();
     let statsMsg = "SYSTEM STATS\n\n";
     statsMsg += `Maintenance: ${maintenanceStatus ? 'ON' : 'OFF'}\n`;
+    statsMsg += `Offsets: ${offsetsPaused ? 'PAUSED' : 'ACTIVE'}\n`;
     statsMsg += `Total Keys: ${totalKeys}\n`;
     statsMsg += `Active: ${activeKeys}\n`;
     statsMsg += `Paused: ${pausedKeysCount}\n`;
