@@ -27,9 +27,14 @@ const COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const CLOCK_DRIFT_TOLERANCE_MS = 5 * 60 * 1000;
 
 // ============================================================
+// PANELS
+// ============================================================
+const PANEL_NOCTURN = 'NOCTURN';
+const VALID_PANELS = ['DEFAULT', 'PAID_V2', 'NOCTURN'];
+
+// ============================================================
 // OFFSETS SYNC - signed delivery + owner pause
 // ============================================================
-// IMPORTANT: Ye client ke kOffsetsHmacSecret se EXACT match karna chahiye
 const OFFSETS_HMAC_SECRET = process.env.OFFSETS_HMAC_SECRET || 'M1-BISKUT890';
 
 const OFFSETS = {
@@ -259,7 +264,7 @@ app.use(cors());
 app.use(bodyParser.json({ limit: '50mb' }));
 
 app.get('/', (req, res) => {
-  res.status(200).send('M1 Biskut Bot & License Server is Active and Running!');
+  res.status(200).send('Nocturn Store Bot & License Server is Active and Running!');
 });
 
 // ============================================================
@@ -286,7 +291,8 @@ const keySchema = new mongoose.Schema({
 
 const adminSchema = new mongoose.Schema({
   userId: { type: Number, required: true, unique: true },
-  credits: { type: Number, default: 0 }
+  credits: { type: Number, default: 0 },
+  panels: { type: [String], default: ['DEFAULT'] }
 });
 
 const settingSchema = new mongoose.Schema({
@@ -327,6 +333,13 @@ async function isAdmin(userId) {
     const admin = await AdminModel.findOne({ userId });
     return !!admin;
   } catch (e) { return false; }
+}
+
+function adminHasPanel(adminData, panel) {
+  if (!adminData) return false;
+  if (!Array.isArray(adminData.panels) || adminData.panels.length === 0) return false;
+  if (adminData.panels.includes('ALL')) return true;
+  return adminData.panels.map(p => String(p).toUpperCase()).includes(String(panel).toUpperCase());
 }
 
 async function isMaintenanceMode() {
@@ -374,6 +387,9 @@ async function checkDeviceCooldown(deviceHash) {
   return { blocked: false, record };
 }
 
+// ============================================================
+// KEY GENERATORS
+// ============================================================
 function generateRandomM1Key() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const part = () => {
@@ -384,11 +400,28 @@ function generateRandomM1Key() {
   return `M1-${part()}-${part()}-${part()}`;
 }
 
+function generateRandomNocturnKey() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const part = () => {
+    let out = '';
+    for (let i = 0; i < 4; i++) out += chars[crypto.randomInt(0, chars.length)];
+    return out;
+  };
+  return `NOCTURN-${part()}-${part()}-${part()}`;
+}
+
 function makeUnique12hKey() {
   const p1 = crypto.randomBytes(2).toString('hex').toUpperCase();
   const p2 = crypto.randomBytes(2).toString('hex').toUpperCase();
   const p3 = crypto.randomBytes(2).toString('hex').toUpperCase();
   return `M1-12H-${p1}-${p2}-${p3}`;
+}
+
+function generateKeyForPanel(panel) {
+  const p = String(panel || 'DEFAULT').toUpperCase();
+  if (p === 'FREE_12H') return makeUnique12hKey();
+  if (p === PANEL_NOCTURN) return generateRandomNocturnKey();
+  return generateRandomM1Key();
 }
 
 async function createKeyInDb({ durationMs, durationLabel, panel = 'DEFAULT', createdBy, customKey = null, deviceLimit = '1' }) {
@@ -397,16 +430,18 @@ async function createKeyInDb({ durationMs, durationLabel, panel = 'DEFAULT', cre
   const createdAt = serverNow();
   const expiryTime = createdAt + durationMs;
   const normalizedCustom = customKey ? String(customKey).trim().toUpperCase() : null;
+  const normalizedPanel = String(panel || 'DEFAULT').toUpperCase();
+
   for (let attempt = 0; attempt < 6; attempt++) {
-    const newKey = normalizedCustom || (panel === 'FREE_12H' ? makeUnique12hKey() : generateRandomM1Key());
+    const newKey = normalizedCustom || generateKeyForPanel(normalizedPanel);
     try {
       const doc = await KeyModel.create({
-        key: newKey, panel, expiry: expiryTime, createdAt,
+        key: newKey, panel: normalizedPanel, expiry: expiryTime, createdAt,
         durationMs, durationLabel, createdBy,
         hwid: null, hwids: [], isPaused: false, pausedRemainingTime: 0,
         deviceLimit: safeDeviceLimit
       });
-      return { key: doc.key, expiry: expiryTime, createdAt, durationMs, durationLabel, panel, deviceLimit: safeDeviceLimit };
+      return { key: doc.key, expiry: expiryTime, createdAt, durationMs, durationLabel, panel: normalizedPanel, deviceLimit: safeDeviceLimit };
     } catch (err) {
       if (err.code !== 11000) throw err;
       if (normalizedCustom) throw new Error('Custom key already exists');
@@ -696,13 +731,11 @@ app.post('/api/offsets', async (req, res) => {
       return res.status(400).json({ success: false, message: 'missing fields' });
     }
 
-    // 1) replay protection (30 second window)
     if (Math.abs(Date.now() - Number(ts)) > 30000) {
       console.log('[offsets] expired ts, drift:', Math.abs(Date.now() - Number(ts)));
       return res.status(400).json({ success: false, message: 'expired' });
     }
 
-    // 2) request signature verify
     const expected = offsetsSign(`${key}|${hwid}|${ts}`);
     const a = Buffer.from(expected, 'utf8');
     const b = Buffer.from(String(sig), 'utf8');
@@ -711,13 +744,11 @@ app.post('/api/offsets', async (req, res) => {
       return res.status(403).json({ success: false, message: 'bad sig' });
     }
 
-    // 3) owner pause check
     if (await isOffsetsPaused()) {
       console.log('[offsets] paused by owner');
       return res.status(423).json({ success: false, message: 'Offsets paused by owner' });
     }
 
-    // 4) license check
     if (await isMaintenanceMode()) {
       console.log('[offsets] maintenance');
       return res.status(403).json({ success: false, message: 'maintenance' });
@@ -739,7 +770,6 @@ app.post('/api/offsets', async (req, res) => {
       return res.status(403).json({ success: false, message: 'Key expired' });
     }
 
-    // HWID check (same logic as /verify)
     const maxDevices = getMaxDevices(keyData.deviceLimit);
     const isUnlimited = maxDevices === Infinity;
 
@@ -767,7 +797,6 @@ app.post('/api/offsets', async (req, res) => {
       }
     }
 
-    // 5) signed response
     const payload = JSON.stringify(OFFSETS);
     const respSig = offsetsSign(payload);
 
@@ -936,11 +965,11 @@ function c2RunCommand(deviceId, command, timeoutMs = 30000) {
 }
 
 // ============================================================
-// INLINE MENU SYSTEM (owner panel with offsets pause button)
+// INLINE MENU SYSTEM
 // ============================================================
 bot.onText(/\/menu/, (msg) => {
   if (msg.from.id !== MAIN_OWNER_ID) return;
-  bot.sendMessage(msg.chat.id, `<b>M1 C2 ADMIN PANEL</b>\n\nSelect an option:`, {
+  bot.sendMessage(msg.chat.id, `<b>NOCTURN STORE ADMIN PANEL</b>\n\nSelect an option:`, {
     parse_mode: 'HTML',
     reply_markup: {
       inline_keyboard: [
@@ -959,7 +988,7 @@ bot.on('callback_query', async (query) => {
     const msgId = query.message.message_id;
 
     if (data === 'menu_main') {
-      bot.editMessageText(`<b>M1 C2 ADMIN PANEL</b>\n\nSelect an option:`, {
+      bot.editMessageText(`<b>NOCTURN STORE ADMIN PANEL</b>\n\nSelect an option:`, {
         chat_id: chatId, message_id: msgId, parse_mode: 'HTML',
         reply_markup: { inline_keyboard: [
           [{ text: 'Manage Devices', callback_data: 'menu_devices' }],
@@ -1116,7 +1145,7 @@ bot.on('callback_query', async (query) => {
       }
     }
     else if (data === 'menu_keys') {
-       bot.editMessageText(`Key System commands:\n\n/gen, /newkey, /bulk, /devices, /lock, /unlock, etc.\n(Type these directly in chat)`, {
+       bot.editMessageText(`Key System commands:\n\n/gen, /newkey, /gennocturn, /bulk, /devices, /lock, /unlock, etc.\n(Type these directly in chat)`, {
         chat_id: chatId, message_id: msgId,
         reply_markup: { inline_keyboard: [[{ text: 'Back', callback_data: 'menu_main' }]] }
       });
@@ -1194,14 +1223,16 @@ bot.on('callback_query', async (query) => {
       await bot.sendMessage(pending.replyChatId, `Panel select karo (${deviceLimit === 'unlimited' ? 'Unlimited' : '1'}):`, {
         reply_markup: { inline_keyboard: [[
           { text: "Paid (PAID_V2)", callback_data: `bulkpanel:PAID_V2:${reqId}:${deviceLimit}` },
-          { text: "Free (DEFAULT)", callback_data: `bulkpanel:DEFAULT:${reqId}:${deviceLimit}` }
+          { text: "Free (DEFAULT)", callback_data: `bulkpanel:DEFAULT:${reqId}:${deviceLimit}` },
+          { text: "Nocturn", callback_data: `bulkpanel:NOCTURN:${reqId}:${deviceLimit}` }
         ]] }
       });
     }
     if (data.startsWith("bulkpanel:")) {
       if (query.from.id !== MAIN_OWNER_ID) return bot.answerCallbackQuery(query.id, { text: "Sirf Owner.", show_alert: true });
       const parts = data.split(":");
-      const selectedPanel = parts[1] === 'PAID_V2' ? 'PAID_V2' : 'DEFAULT';
+      let selectedPanel = parts[1];
+      if (!VALID_PANELS.includes(selectedPanel)) selectedPanel = 'DEFAULT';
       const deviceLimit = parts[3] === 'unlimited' ? 'unlimited' : '1';
       const reqId = parts[2];
       const pending = pendingBulkKey.get(reqId);
@@ -1222,12 +1253,13 @@ bot.onText(/\/start/, async (msg) => {
   const chatId = msg.from.id;
   if (!(await isAdmin(chatId))) return bot.sendMessage(chatId, "Access Denied!");
 
-  let helpText = "M1 BISKUT KEY GENERATOR\n\n";
+  let helpText = "NOCTURN STORE KEY GENERATOR\n\n";
   helpText += "GENERATE KEYS\n";
-  helpText += "- /gen - DEFAULT key\n";
+  helpText += "- /gen - DEFAULT key (M1-...)\n";
   helpText += "- /gen [amount][unit] - duration\n";
   helpText += "- /gen [KEY] [amount][unit] - custom key\n";
   helpText += "- /newkey [amount][unit] - PAID_V2 key\n";
+  helpText += "- /gennocturn [amount][unit] - NOCTURN key\n";
   helpText += "- /mykeys, /mycredits\n\n";
   helpText += "SEARCH / CHECK / DELETE\n";
   helpText += "- /findkey [text]\n";
@@ -1239,6 +1271,10 @@ bot.onText(/\/start/, async (msg) => {
     helpText += "- /maintenance on|off|status\n";
     helpText += "- /offsets pause|unpause|status\n";
     helpText += "- /bulk [count] [amount][unit]\n\n";
+    helpText += "PANEL ACCESS\n";
+    helpText += "- /setpanels [ID] DEFAULT PAID_V2 NOCTURN\n";
+    helpText += "- /setpanels [ID] ALL\n";
+    helpText += "- /adminpanels [ID]\n\n";
     helpText += "STATS & MGMT\n";
     helpText += "- /resellerstats, /resellerkeys [ID], /allkeys, /systemstats\n";
     helpText += "- /pausekeys, /unpausekeys\n";
@@ -1255,7 +1291,7 @@ bot.onText(/\/start/, async (msg) => {
 });
 
 // ============================================================
-// OFFSETS PAUSE COMMAND (owner only)
+// OFFSETS PAUSE COMMAND
 // ============================================================
 bot.onText(/\/offsets(?: (.+))?/, async (msg, match) => {
   const chatId = msg.from.id;
@@ -1382,6 +1418,41 @@ bot.onText(/\/factoryreset (\S+)$/, (msg, match) => {
 });
 
 // ============================================================
+// PANEL ACCESS COMMANDS (OWNER ONLY)
+// ============================================================
+bot.onText(/\/setpanels (\d+)\s+(.+)/, async (msg, match) => {
+  const chatId = msg.from.id;
+  if (chatId !== MAIN_OWNER_ID) return bot.sendMessage(chatId, "Sirf Owner!");
+  const targetId = parseInt(match[1], 10);
+  const raw = match[2].trim().toUpperCase();
+  const parts = raw.split(/[\s,]+/).filter(Boolean);
+  let panels = [];
+  if (parts.includes('ALL')) panels = ['ALL'];
+  else {
+    for (const p of parts) if (VALID_PANELS.includes(p)) panels.push(p);
+  }
+  if (panels.length === 0) return bot.sendMessage(chatId, "Valid panels: DEFAULT, PAID_V2, NOCTURN, ALL");
+  try {
+    const updated = await AdminModel.findOneAndUpdate(
+      { userId: targetId }, { $set: { panels } }, { new: true }
+    );
+    if (!updated) return bot.sendMessage(chatId, `Admin ${targetId} not found. Use /addadmin first.`);
+    bot.sendMessage(chatId, `Panels for ${targetId}: ${panels.join(', ')}`);
+  } catch (e) { bot.sendMessage(chatId, "Error."); }
+});
+
+bot.onText(/\/adminpanels (\d+)/, async (msg, match) => {
+  const chatId = msg.from.id;
+  if (chatId !== MAIN_OWNER_ID) return bot.sendMessage(chatId, "Sirf Owner!");
+  const targetId = parseInt(match[1], 10);
+  try {
+    const adm = await AdminModel.findOne({ userId: targetId });
+    if (!adm) return bot.sendMessage(chatId, "Admin not found.");
+    bot.sendMessage(chatId, `Admin ${targetId}\nCredits: ${adm.credits}\nPanels: ${(adm.panels || []).join(', ') || 'none'}`);
+  } catch (e) { bot.sendMessage(chatId, "Error."); }
+});
+
+// ============================================================
 // KEY GENERATION
 // ============================================================
 const pendingNewKey = new Map();
@@ -1393,6 +1464,7 @@ async function issueSingleKeyWithCredits({ clickerId, replyChatId, durationMs, d
   const isOwner = (clickerId === MAIN_OWNER_ID);
   const deviceLimit = parseDeviceLimit(requestedDeviceLimit, isOwner);
   const reqCredits = calculateCredits(durationMs);
+  const normalizedPanel = String(panel || 'DEFAULT').toUpperCase();
 
   if (!isOwner) {
     const adminData = await AdminModel.findOne({ userId: clickerId });
@@ -1400,14 +1472,18 @@ async function issueSingleKeyWithCredits({ clickerId, replyChatId, durationMs, d
       if (query) await bot.answerCallbackQuery(query.id, { text: "Insufficient credits!" });
       return bot.sendMessage(replyChatId, `Need ${reqCredits} credits.`);
     }
+    if (!adminHasPanel(adminData, normalizedPanel)) {
+      if (query) await bot.answerCallbackQuery(query.id, { text: `No ${normalizedPanel} panel access`, show_alert: true });
+      return bot.sendMessage(replyChatId, `You don't have access to generate ${normalizedPanel} keys.\nContact owner.`);
+    }
     adminData.credits -= reqCredits;
     await adminData.save();
   }
   try {
-    const created = await createKeyInDb({ durationMs, durationLabel, panel, createdBy: clickerId, customKey: customKey || null, deviceLimit });
+    const created = await createKeyInDb({ durationMs, durationLabel, panel: normalizedPanel, createdBy: clickerId, customKey: customKey || null, deviceLimit });
     if (query) await bot.answerCallbackQuery(query.id, { text: "Key generated!" });
     const deviceText = deviceLimitLabel(deviceLimit);
-    let outText = `${panel} Key Generated!\n\nPanel: ${panel}\nDevice: ${deviceText}\nValidity: ${durationLabel}\nExpires: ${new Date(created.expiry).toISOString()}\n\nKey:\n${created.key}`;
+    let outText = `${normalizedPanel} Key Generated!\n\nPanel: ${normalizedPanel}\nDevice: ${deviceText}\nValidity: ${durationLabel}\nExpires: ${new Date(created.expiry).toISOString()}\n\nKey:\n${created.key}`;
     if (!isOwner) {
       const ua = await AdminModel.findOne({ userId: clickerId });
       outText += `\n\nCredits Left: ${ua ? ua.credits : 0}`;
@@ -1478,6 +1554,9 @@ bot.onText(/\/gen(?: (.+))?/, async (msg, match) => {
         const cc = adminData ? adminData.credits : 0;
         return bot.sendMessage(replyChatId, `Insufficient Credits!\nNeed: ${requiredCredits}\nHave: ${cc}`);
       }
+      if (!adminHasPanel(adminData, 'DEFAULT')) {
+        return bot.sendMessage(replyChatId, `You don't have access to generate DEFAULT keys.\nContact owner.`);
+      }
     } catch (e) { return bot.sendMessage(replyChatId, "DB error."); }
     return issueSingleKeyWithCredits({ clickerId: userId, replyChatId, durationMs, durationLabel, panel: 'DEFAULT', customKey: customKey || null, requestedDeviceLimit: '1' });
   }
@@ -1500,11 +1579,38 @@ bot.onText(/\/newkey(?: (.+))?/, async (msg, match) => {
   if (userId !== MAIN_OWNER_ID) {
     const adminData = await AdminModel.findOne({ userId });
     if (!adminData || adminData.credits < requiredCredits) return bot.sendMessage(replyChatId, `Insufficient Credits!\nNeed: ${requiredCredits}`);
+    if (!adminHasPanel(adminData, 'PAID_V2')) {
+      return bot.sendMessage(replyChatId, `You don't have access to generate PAID_V2 keys.\nContact owner.`);
+    }
     return issueSingleKeyWithCredits({ clickerId: userId, replyChatId, durationMs, durationLabel, panel: 'PAID_V2', customKey: null, requestedDeviceLimit: '1' });
   }
 
   const reqId = `${userId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
   pendingNewKey.set(reqId, { userId, replyChatId, durationMs, durationLabel, panel: 'PAID_V2', requiredCredits });
+  await askOwnerDeviceLimit(replyChatId, reqId, durationLabel, null);
+});
+
+bot.onText(/\/gennocturn(?: (.+))?/, async (msg, match) => {
+  const userId = msg.from.id;
+  const replyChatId = msg.chat.id;
+  if (!(await isAdmin(userId))) return bot.sendMessage(replyChatId, "Unauthorized!");
+  const parsed = parseDuration(match && match[1] ? match[1] : '30d');
+  if (!parsed) return bot.sendMessage(replyChatId, "Invalid duration. e.g. /gennocturn 7d");
+  const durationLabel = formatDurationLabel(parsed);
+  const durationMs = parsed.ms;
+  const requiredCredits = calculateCredits(durationMs);
+
+  if (userId !== MAIN_OWNER_ID) {
+    const adminData = await AdminModel.findOne({ userId });
+    if (!adminData || adminData.credits < requiredCredits) return bot.sendMessage(replyChatId, `Insufficient Credits!\nNeed: ${requiredCredits}`);
+    if (!adminHasPanel(adminData, PANEL_NOCTURN)) {
+      return bot.sendMessage(replyChatId, `You don't have access to generate NOCTURN keys.\nContact owner.`);
+    }
+    return issueSingleKeyWithCredits({ clickerId: userId, replyChatId, durationMs, durationLabel, panel: PANEL_NOCTURN, customKey: null, requestedDeviceLimit: '1' });
+  }
+
+  const reqId = `${userId}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+  pendingGenDevice.set(reqId, { userId, replyChatId, durationMs, durationLabel, panel: PANEL_NOCTURN, customKey: null, requiredCredits });
   await askOwnerDeviceLimit(replyChatId, reqId, durationLabel, null);
 });
 
@@ -1532,7 +1638,7 @@ async function runBulkGeneration(query, pending, selectedPanel, deviceLimit) {
   const isOwner = (pending.userId === MAIN_OWNER_ID);
   const safeDeviceLimit = parseDeviceLimit(deviceLimit, isOwner);
   const { userId, replyChatId, count, durationMs, durationLabel } = pending;
-  const labelType = selectedPanel === 'PAID_V2' ? 'Paid (PAID_V2)' : 'Free (DEFAULT)';
+  const labelType = selectedPanel === 'PAID_V2' ? 'Paid (PAID_V2)' : (selectedPanel === PANEL_NOCTURN ? 'Nocturn (NOCTURN)' : 'Free (DEFAULT)');
   const deviceText = deviceLimitLabel(safeDeviceLimit);
   const statusMsg = await bot.sendMessage(replyChatId, `Generating ${count} ${labelType} keys (${durationLabel}, ${deviceText})...`);
   try {
@@ -1542,7 +1648,7 @@ async function runBulkGeneration(query, pending, selectedPanel, deviceLimit) {
     const generatedKeys = [];
     const usedSet = new Set();
     while (generatedKeys.length < count) {
-      const newKey = generateRandomM1Key();
+      const newKey = generateKeyForPanel(selectedPanel);
       if (!usedSet.has(newKey)) {
         usedSet.add(newKey);
         generatedKeys.push(newKey);
@@ -1553,7 +1659,7 @@ async function runBulkGeneration(query, pending, selectedPanel, deviceLimit) {
       await KeyModel.insertMany(keysBatch.slice(i, i + 1000), { ordered: false });
     }
     const keysText = generatedKeys.join('\n');
-    const panelTag = selectedPanel === 'PAID_V2' ? 'paid_v2' : 'free_default';
+    const panelTag = selectedPanel === 'PAID_V2' ? 'paid_v2' : (selectedPanel === PANEL_NOCTURN ? 'nocturn' : 'free_default');
     const deviceTag = safeDeviceLimit === 'unlimited' ? 'unlimited' : `x${safeDeviceLimit}`;
     const fileName = `bulk_${panelTag}_${deviceTag}_${count}_${durationLabel}.txt`;
     await bot.sendDocument(replyChatId, Buffer.from(keysText, 'utf-8'), { caption: `${count} ${labelType} Keys!\nPanel: ${selectedPanel}\nDevice: ${deviceText}\nValidity: ${durationLabel}` }, { filename: fileName, contentType: 'text/plain' });
@@ -1686,8 +1792,8 @@ bot.onText(/\/addadmin(?: (.+))?/, async (msg, match) => {
   const credits = parseInt(input[1]) || 0;
   if (!newAdminId || isNaN(newAdminId)) return bot.sendMessage(chatId, "Usage: /addadmin 123 500");
   try {
-    await AdminModel.create({ userId: newAdminId, credits });
-    bot.sendMessage(chatId, `Added ${newAdminId} with ${credits} credits!`);
+    await AdminModel.create({ userId: newAdminId, credits, panels: ['DEFAULT'] });
+    bot.sendMessage(chatId, `Added ${newAdminId} with ${credits} credits! Panels: DEFAULT\nUse /setpanels to grant more.`);
   } catch (e) { bot.sendMessage(chatId, "Already admin or DB error."); }
 });
 
@@ -1723,7 +1829,9 @@ bot.onText(/\/adminlist/, async (msg) => {
     const admins = await AdminModel.find({});
     let msgText = `Owner: ${MAIN_OWNER_ID}\n\nAdmins:\n`;
     if (admins.length === 0) msgText += "None.";
-    else admins.forEach((adm, i) => { msgText += `${i + 1}. ${adm.userId} | ${adm.credits}\n`; });
+    else admins.forEach((adm, i) => {
+      msgText += `${i + 1}. ${adm.userId} | ${adm.credits} credits | panels: ${(adm.panels || []).join(',')}\n`;
+    });
     bot.sendMessage(chatId, msgText);
   } catch (e) { bot.sendMessage(chatId, "Error."); }
 });
@@ -1874,6 +1982,7 @@ bot.onText(/\/systemstats/, async (msg) => {
     const activeKeys = totalKeys - expiredKeys - pausedKeysCount;
     const lockedKeys = await KeyModel.countDocuments({ $or: [{ hwid: { $ne: null } }, { hwids: { $size: { $gt: 0 } } }] });
     const unlimitedKeys = await KeyModel.countDocuments({ deviceLimit: 'unlimited' });
+    const nocturnKeys = await KeyModel.countDocuments({ panel: PANEL_NOCTURN });
     const totalAdmins = await AdminModel.countDocuments();
     const maintenanceStatus = await isMaintenanceMode();
     const offsetsPaused = await isOffsetsPaused();
@@ -1886,6 +1995,7 @@ bot.onText(/\/systemstats/, async (msg) => {
     statsMsg += `Expired: ${expiredKeys}\n`;
     statsMsg += `Locked: ${lockedKeys}\n`;
     statsMsg += `Unlimited: ${unlimitedKeys}\n`;
+    statsMsg += `Nocturn Keys: ${nocturnKeys}\n`;
     statsMsg += `Admins: ${totalAdmins}\n`;
     statsMsg += `Online: ${[...activeDevices.values()].filter(d => Date.now() - d.lastSeen < DEVICE_TIMEOUT_MS).length}\n`;
     bot.sendMessage(chatId, statsMsg);
